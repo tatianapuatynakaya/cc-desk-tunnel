@@ -376,7 +376,8 @@ case "$command" in
   upgrade)
     if [[ -d "$ROOT/.git" ]] && command -v git >/dev/null; then
       say "拉取最新代码…" "Pulling latest source…"
-      git -c safe.directory="$ROOT" -C "$ROOT" pull --ff-only || say "未能自动 fast-forward，继续使用本地代码构建。" "Could not fast-forward; building current checkout." >&2
+      (umask 022 && git -c safe.directory="$ROOT" -C "$ROOT" pull --ff-only) || say "未能自动 fast-forward，继续使用本地代码构建。" "Could not fast-forward; building current checkout." >&2
+      chmod -R a+rX "$ROOT/apps" "$ROOT/packages" "$ROOT/deploy" "$ROOT/scripts" 2>/dev/null || true
     fi
     say "程序版本 $(version_of)。" "Program version $(version_of)."
     link_command

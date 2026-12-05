@@ -20,6 +20,8 @@ import {
 } from '../src/antigravity.ts';
 import { clearServiceVariables, environmentConfig } from '../src/config.ts';
 import { NativeInput } from '../src/native-input.ts';
+import { UsageLog } from '../src/usage.ts';
+import { DatabaseSync } from 'node:sqlite';
 
 function writeFakeAcpScript(dir: string) {
   const scriptPath = join(dir, 'fake-agy.mjs');
@@ -311,6 +313,8 @@ test('runAntigravity drives ACP turn, permission approval, fork, status, and ter
 
     let approvedToolId = '';
     let endedTurnTokens = 0;
+    const db = new DatabaseSync(':memory:');
+    const usageLog = new UsageLog(db);
 
     const status = await runAntigravity(
       { backend: 'antigravity', executable: fakeExe },
@@ -334,6 +338,7 @@ test('runAntigravity drives ACP turn, permission approval, fork, status, and ter
         turnEnded: (t) => {
           endedTurnTokens = t.outputTokens;
         },
+        recordUsage: (entry) => usageLog.recordRequest(entry),
         controls: {},
       },
     );
@@ -341,6 +346,12 @@ test('runAntigravity drives ACP turn, permission approval, fork, status, and ter
     assert.equal(status, 'completed');
     assert.equal(approvedToolId, 'call_1');
     assert.equal(endedTurnTokens, 20);
+    const recordedStats = usageLog.sessionStats(proxySessionId);
+    assert.equal(recordedStats.requests, 1);
+    assert.equal(recordedStats.inputTokens, 800);
+    assert.equal(recordedStats.outputTokens, 20);
+    assert.equal(recordedStats.cacheReadTokens, 100);
+    db.close();
     assert.equal(readAgySessionId(dataDir, proxySessionId), '11111111-1111-4111-8111-111111111111');
     assert.ok(events.some((e) => e.type === 'native.session' && e.model === 'gemini-4-carbon'));
     assert.ok(events.some((e) => e.type === 'thinking.delta' && e.text === 'thinking...'));

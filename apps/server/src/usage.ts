@@ -164,6 +164,44 @@ export class UsageLog {
     }
     return resets;
   }
+  // Records a single model request directly (used by adapters without OTLP telemetry, such as Antigravity).
+  recordRequest(entry: {
+    at: number;
+    sessionId: string;
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    costUsd?: number;
+    durationMs: number;
+    ttftMs: number | null;
+    source?: string;
+    requestId?: string;
+    promptId?: string;
+  }) {
+    this.database
+      .prepare(
+        `INSERT OR IGNORE INTO api_requests
+      (at, session_id, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, duration_ms, ttft_ms, source, request_id, prompt_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        entry.at,
+        entry.sessionId,
+        entry.model || 'unknown',
+        Math.max(0, Math.round(entry.inputTokens)),
+        Math.max(0, Math.round(entry.outputTokens)),
+        Math.max(0, Math.round(entry.cacheReadTokens)),
+        Math.max(0, Math.round(entry.cacheCreationTokens)),
+        entry.costUsd ?? 0,
+        Math.max(0, Math.round(entry.durationMs)),
+        entry.ttftMs === null ? null : Math.max(0, Math.round(entry.ttftMs)),
+        entry.source ?? 'sdk',
+        entry.requestId ?? null,
+        entry.promptId ?? null,
+      );
+  }
   // Accepts one OTLP/HTTP JSON log export and keeps only the model request records.
   ingest(body: unknown) {
     const insert = this.database.prepare(`INSERT OR IGNORE INTO api_requests

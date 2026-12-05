@@ -929,6 +929,7 @@ export function createProxyServer(options: ServerOptions) {
             ...(background ? { waiting: 'background' as const } : {}),
           }),
         turnEnded: (turn) => track(run.stats(() => turnStats(run, turn))),
+        recordUsage: (entry) => usage.recordRequest(entry),
         dataDir: store.directory,
         resume: store.hasNativeContext(run.sessionId),
         signal: run.controller.signal,

@@ -144,6 +144,22 @@ export type ClaudeRun = {
     promptIds: string[];
     background: boolean;
   }) => void;
+  // Direct usage recording for adapters that do not emit OTLP telemetry.
+  recordUsage?: (entry: {
+    at: number;
+    sessionId: string;
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    costUsd?: number;
+    durationMs: number;
+    ttftMs: number | null;
+    source?: string;
+    requestId?: string;
+    promptId?: string;
+  }) => void;
   // Filled in while the CLI is running, so the service can ask it for fresh account quota mid-run and end
   // one of its background tasks.
   controls: {

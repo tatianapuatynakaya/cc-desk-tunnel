@@ -484,6 +484,7 @@ export async function runAntigravity(
   let latestCommands: AcpAvailableCommand[] = cachedCapabilities?.commands ?? [];
   let tierName = cachedCapabilities?.tierName;
   const contextState: { latest: { used: number; size: number } | null } = { latest: null };
+  let turnFirstChunkAt: number | null = null;
   let totalUsage = {
     inputTokens: 0,
     outputTokens: 0,
@@ -533,6 +534,7 @@ export async function runAntigravity(
     if (kind === 'agent_message_chunk') {
       const content = update.content as JsonRecord | undefined;
       if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        turnFirstChunkAt ??= Date.now();
         run.emit({ type: 'text.delta', messageId, text: content.text });
       }
       return;
@@ -540,6 +542,7 @@ export async function runAntigravity(
     if (kind === 'agent_thought_chunk') {
       const content = update.content as JsonRecord | undefined;
       if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        turnFirstChunkAt ??= Date.now();
         run.emit({ type: 'thinking.delta', messageId, text: content.text });
       }
       return;
@@ -771,6 +774,7 @@ export async function runAntigravity(
     for await (const userMessage of run.input.stream()) {
       if (run.signal.aborted) break;
       const turnStartedAt = Date.now();
+      turnFirstChunkAt = null;
       messageId = randomUUID();
       const promptContent =
         typeof userMessage.message.content === 'string'
@@ -788,24 +792,45 @@ export async function runAntigravity(
         prompt: [{ type: 'text', text: promptContent }],
       });
 
+      const turnEndedAt = Date.now();
       const turnUsage = promptResult.usage;
       const outTokens = turnUsage?.outputTokens ?? 0;
+      const inTokens = turnUsage?.inputTokens ?? 0;
+      const cacheRead = turnUsage?.cachedReadTokens ?? 0;
+      const cacheWrite = turnUsage?.cachedWriteTokens ?? 0;
       if (turnUsage) {
         totalUsage = {
-          inputTokens: totalUsage.inputTokens + (turnUsage.inputTokens ?? 0),
+          inputTokens: totalUsage.inputTokens + inTokens,
           outputTokens: totalUsage.outputTokens + outTokens,
-          cacheReadTokens: totalUsage.cacheReadTokens + (turnUsage.cachedReadTokens ?? 0),
-          cacheWriteTokens: totalUsage.cacheWriteTokens + (turnUsage.cachedWriteTokens ?? 0),
+          cacheReadTokens: totalUsage.cacheReadTokens + cacheRead,
+          cacheWriteTokens: totalUsage.cacheWriteTokens + cacheWrite,
         };
       }
+
+      const promptId = userMessage.uuid ?? randomUUID();
+      run.recordUsage?.({
+        at: turnEndedAt,
+        sessionId: run.sessionId,
+        model: currentModel || 'antigravity',
+        inputTokens: inTokens,
+        outputTokens: outTokens,
+        cacheReadTokens: cacheRead,
+        cacheCreationTokens: cacheWrite,
+        costUsd: 0,
+        durationMs: Math.max(1, turnEndedAt - turnStartedAt),
+        ttftMs: turnFirstChunkAt ? Math.max(0, turnFirstChunkAt - turnStartedAt) : null,
+        source: 'sdk',
+        requestId: randomUUID(),
+        promptId,
+      });
 
       run.turnEnded({
         messageId: userMessage.uuid,
         startedAt: turnStartedAt,
-        endedAt: Date.now(),
+        endedAt: turnEndedAt,
         requests: 1,
         outputTokens: outTokens,
-        promptIds: [],
+        promptIds: [promptId],
         background: false,
       });
 

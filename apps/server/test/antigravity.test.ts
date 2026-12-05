@@ -13,6 +13,7 @@ import {
   mapAcpConfigToCapabilities,
   mapAcpModeToProtocol,
   mapProtocolModeToAcp,
+  parseAntigravityUsage,
   readAgySessionId,
   readAntigravityStatus,
   runAntigravity,
@@ -276,6 +277,21 @@ test('mode mapping and tool output extraction helpers work', () => {
   assert.equal(caps.models[0]?.value, 'gemini-4-neon');
   assert.deepEqual(caps.models[0]?.supportedEffortLevels, ['low', 'high']);
   assert.deepEqual(caps.commands, ['compact']);
+
+  const quotaWindows = parseAntigravityUsage(
+    [
+      'Gemini Models\tWeekly Limit Remaining\t69%\t2026-12-11T05:42:28Z',
+      'Gemini Models\tFive Hour Limit Remaining\t74%\t2026-12-05T10:06:46Z',
+      'Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z',
+      'Claude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z',
+    ].join('\n'),
+  );
+  assert.deepEqual(quotaWindows, [
+    { name: 'five_hour', utilization: 26, resetsAt: '2026-12-05T10:06:46Z' },
+    { name: 'seven_day', utilization: 31, resetsAt: '2026-12-11T05:42:28Z' },
+    { name: 'Claude and GPT (5h)', utilization: 0, resetsAt: null },
+    { name: 'seven_day:Claude and GPT', utilization: 0, resetsAt: null },
+  ]);
 });
 
 test('runAntigravity drives ACP turn, permission approval, fork, status, and terminal prep', async () => {

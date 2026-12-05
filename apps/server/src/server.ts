@@ -72,6 +72,7 @@ import {
 } from './claude.ts';
 import type { ClaudeOptions, ClaudeRun, PlanDecision, Unanswered } from './claude.ts';
 import {
+  AntigravityLogin,
   antigravityAccountStatus,
   antigravityDeleteSession,
   antigravityForkSession,
@@ -80,6 +81,7 @@ import {
   emptyAntigravitySettings,
   readAgySessionId,
   readAntigravityStatus,
+  refreshAntigravityQuota,
   runAntigravity,
 } from './antigravity.ts';
 import { Countdowns } from './approval-countdown.ts';
@@ -279,7 +281,7 @@ type Seat = {
   opening?: Promise<void>;
   away?: NodeJS.Timeout;
 };
-type Login = { process: NativeLogin; owner: Peer; url?: string };
+type Login = { process: NativeLogin | AntigravityLogin; owner: Peer; url?: string };
 type CommandOf<T extends Command['type']> = Extract<Command, { type: T }>;
 export type ServerOptions = {
   token: string;
@@ -996,9 +998,11 @@ export function createProxyServer(options: ServerOptions) {
 
   async function publishAccount(target?: Peer, notice?: Words) {
     if (isAgy) {
+      const accountInfo = await antigravityAccountStatus(options.claude!);
+      if (accountInfo.loggedIn) void refreshAntigravityQuota(options.claude!).catch(() => {});
       const state: AccountState = {
-        ...(await antigravityAccountStatus(options.claude!)),
-        login: null,
+        ...accountInfo,
+        login: login?.url ? { url: login.url, method: login.process.method } : null,
         ...(notice ? { notice } : {}),
       };
       if (target) send(target, { type: 'account.state', ...state });
@@ -1020,14 +1024,8 @@ export function createProxyServer(options: ServerOptions) {
     if (!options.claude)
       throw new DomainError('native_unavailable', phrase('service:simulation.noAccount'));
     if (command.type === 'account.status') {
+      if (isAgy) await refreshAntigravityQuota(options.claude!, { asked: true }).catch(() => {});
       await publishAccount(peer);
-      return;
-    }
-    if (isAgy) {
-      await publishAccount(
-        peer,
-        'Antigravity sign-in is managed on the server via `agy acp --login` or GEMINI_API_KEY.',
-      );
       return;
     }
     if (command.type === 'account.code') {
@@ -1040,6 +1038,49 @@ export function createProxyServer(options: ServerOptions) {
     }
     if (command.type === 'account.cancel') {
       login?.process.cancel();
+      return;
+    }
+    if (isAgy) {
+      if (command.type !== 'account.login' || command.method === 'setup-token') {
+        await publishAccount(
+          peer,
+          'Antigravity only supports standard Google sign-in here (or `sudo agy-desk-tunnel login` on the server).',
+        );
+        return;
+      }
+      if (terminals.size || runs.size || mutations.size)
+        throw new DomainError('native_busy', phrase('service:account.busy'));
+      if (!login) {
+        const current: Login = {
+          owner: peer,
+          process: new AntigravityLogin(
+            options.claude.executable,
+            (succeeded) => {
+              if (login === current) login = undefined;
+              if (closing) return;
+              if (succeeded) {
+                quotas.clear();
+                void refreshAntigravityQuota(options.claude!, { asked: true }).catch(() => {});
+              }
+              const notice =
+                succeeded || current.process.cancelled ? undefined : current.process.error;
+              void publishAccount(undefined, notice).catch(() => {});
+            },
+            (text) => {
+              if (login === current && !closing)
+                void publishAccount(undefined, text).catch(() => {});
+            },
+          ),
+        };
+        login = current;
+        try {
+          current.url = await current.process.url;
+        } catch (error) {
+          if (login === current) login = undefined;
+          throw new DomainError('login_failed', wordsOf(error));
+        }
+      }
+      await publishAccount();
       return;
     }
     if (terminals.size || runs.size || mutations.size)
@@ -1147,7 +1188,7 @@ export function createProxyServer(options: ServerOptions) {
             nativeRoot(command.sessionId),
             command.sessionId,
             controller.signal,
-            { previous: store.lastMetrics(command.sessionId)?.usage },
+            { asked: command.quota, previous: store.lastMetrics(command.sessionId)?.usage },
           )
         : await readNativeStatus(
             options.claude,

@@ -259,6 +259,12 @@ export class Quotas {
     this.observed.observeWindows(this.login ?? '', windows, now);
     this.tell(now);
   }
+  // Directly records a complete quota snapshot from an external adapter (such as `agy -p /usage`).
+  record(login: string, rateLimits: AccountQuota['rateLimits'], now = Date.now()) {
+    this.heard(login);
+    this.reads.set(login, { at: now, rateLimits });
+    this.tell(now);
+  }
   // The quota of the login last heard, as the service holds it, and why its last read failed if it did.
   current(now = Date.now()): AccountQuota {
     const login = this.login ?? '';

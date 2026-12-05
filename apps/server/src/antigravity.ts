@@ -1,13 +1,15 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { spawn as spawnPty } from 'node-pty';
 import type { McpHttpServerConfig } from '@anthropic-ai/claude-agent-sdk';
-import { phrase } from '@cc-desk-tunnel/i18n';
+import { phrase, type Words } from '@cc-desk-tunnel/i18n';
 import type {
+  AccountQuota,
   AccountState,
   Effort,
   EventPayload,
@@ -18,11 +20,12 @@ import type {
   Session,
 } from '@cc-desk-tunnel/protocol';
 import { effortSchema } from '@cc-desk-tunnel/protocol';
-import { prepareNativeDirectory, sshPath } from './claude.ts';
+import { prepareNativeDirectory, quotas, sshPath } from './claude.ts';
 import type { ClaudeOptions, ClaudeRun } from './claude.ts';
 import type { Execution } from './device-terms.ts';
 import { said } from './errors.ts';
 import { definedEnvironment } from './native-terminal.ts';
+import type { TerminalSpawner } from './native-terminal.ts';
 import { sessionPrompt } from './session-prompt.ts';
 import type { SessionMcpPrompt } from './session-prompt.ts';
 
@@ -640,6 +643,10 @@ export async function runAntigravity(
   run.signal.addEventListener('abort', onAbort, { once: true });
   if (run.signal.aborted) onAbort();
 
+  run.controls.refresh = async (asked) => {
+    await refreshAntigravityQuota(options, { asked: Boolean(asked) });
+  };
+
   try {
     const init = await client.call<{
       agentInfo?: { name?: string; version?: string };
@@ -840,6 +847,7 @@ export async function runAntigravity(
         is_error: promptResult.stopReason === 'error',
         user_message_uuid: userMessage.uuid,
       } as never;
+      void refreshAntigravityQuota(options).catch(() => {});
       run.input.observe(syntheticResult);
       if (promptResult.stopReason === 'error') turnFailed = true;
       if (run.input.endTurn(syntheticResult, false)) {
@@ -901,8 +909,9 @@ export async function readAntigravityStatus(
   nativeRoot: string,
   sessionId: string,
   signal: AbortSignal,
-  { previous = null }: { previous?: NativeMetrics['usage'] } = {},
+  { asked = false, previous = null }: { asked?: boolean; previous?: NativeMetrics['usage'] } = {},
 ): Promise<EventPayload[]> {
+  void refreshAntigravityQuota(options, { asked }).catch(() => {});
   const cwd = prepareNativeDirectory(options, dataDir, nativeRoot);
   const client = new AgyAcpClient(options.executable, ['acp'], {
     cwd,
@@ -958,6 +967,185 @@ export async function readAntigravityStatus(
     clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
     client.close();
+  }
+}
+
+type QuotaWindows = NonNullable<AccountQuota['rateLimits']>['windows'];
+
+export function parseAntigravityUsage(output: string): QuotaWindows {
+  const windows: QuotaWindows = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split('\t').map((c) => c.trim());
+    if (cols.length < 3) continue;
+    const [group, period, pctText, resetText] = cols;
+    const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(pctText ?? '');
+    if (!pctMatch) continue;
+    const remaining = Number(pctMatch[1]);
+    if (!Number.isFinite(remaining)) continue;
+    const utilization = Math.max(0, Math.min(100, Math.round((100 - remaining) * 10) / 10));
+    const parsedReset = resetText ? Date.parse(resetText) : NaN;
+    // Ignore Unix epoch placeholder (`1970-01-01T00:00:00Z`) when a bucket hasn't been used yet.
+    const resetsAt = Number.isFinite(parsedReset) && parsedReset > 86_400_000 ? resetText : null;
+    const isGemini = /^gemini\b/i.test(group ?? '');
+    const isFiveHour = /five\s*hour|5\s*hour/i.test(period ?? '');
+    const isWeekly = /week/i.test(period ?? '');
+    let name: string;
+    if (isGemini && isFiveHour) name = 'five_hour';
+    else if (isGemini && isWeekly) name = 'seven_day';
+    else if (isWeekly) name = `seven_day:${group!.replace(/\s+models$/i, '')}`;
+    else if (isFiveHour) name = `${group!.replace(/\s+models$/i, '')} (5h)`;
+    else name = `${group} (${period})`;
+    windows.push({ name, utilization, resetsAt });
+  }
+  const rank = (name: string) =>
+    name === 'five_hour' ? 0 : name === 'seven_day' ? 1 : name.startsWith('seven_day:') ? 3 : 2;
+  return windows.sort((a, b) => rank(a.name) - rank(b.name));
+}
+
+let lastQuotaReadAt = 0;
+let pendingQuotaRead: Promise<void> | undefined;
+
+export async function refreshAntigravityQuota(
+  options: ClaudeOptions,
+  { asked = false, minIntervalMs = 30_000 }: { asked?: boolean; minIntervalMs?: number } = {},
+): Promise<void> {
+  if (pendingQuotaRead) return pendingQuotaRead;
+  const now = Date.now();
+  if (!asked && lastQuotaReadAt && now - lastQuotaReadAt < minIntervalMs) return;
+  pendingQuotaRead = (async () => {
+    try {
+      const stdout = await new Promise<string>((resolve, reject) => {
+        execFile(
+          options.executable,
+          ['-p', '/usage'],
+          {
+            env: buildSpawnEnv(options),
+            timeout: 15_000,
+            ...(process.platform === 'win32' && /\.(cmd|bat)$/i.test(options.executable)
+              ? { shell: true }
+              : {}),
+          },
+          (error, out) => {
+            if (error && !out?.trim()) reject(error);
+            else resolve(out ?? '');
+          },
+        );
+      });
+      const windows = parseAntigravityUsage(stdout);
+      lastQuotaReadAt = Date.now();
+      if (windows.length) {
+        quotas.record(
+          'antigravity',
+          { available: true, windows, measuredAt: new Date(lastQuotaReadAt).toISOString() },
+          lastQuotaReadAt,
+        );
+      }
+    } catch {
+      // Quota read is best-effort; never fail an active turn or status query.
+    } finally {
+      pendingQuotaRead = undefined;
+    }
+  })();
+  return pendingQuotaRead;
+}
+
+const ansiSequences = /\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]/g;
+
+export class AntigravityLogin {
+  url: Promise<string>;
+  readonly method = 'browser' as const;
+  error?: Words;
+  cancelled = false;
+  private process: ReturnType<TerminalSpawner>;
+  private output = '';
+  private timer: ReturnType<typeof setTimeout>;
+  private enterTimer?: ReturnType<typeof setTimeout>;
+
+  constructor(
+    executable: string,
+    exit: (succeeded: boolean, token?: string) => void,
+    reply: (text: string) => void = () => {},
+    options: { spawn?: TerminalSpawner; timeoutMs?: number } = {},
+  ) {
+    let found!: (url: string) => void;
+    let failed!: (error: Error) => void;
+    this.url = new Promise((resolve, reject) => {
+      found = resolve;
+      failed = reject;
+    });
+    this.url.catch(() => {});
+
+    this.process = (options.spawn ?? spawnPty)(executable, ['acp', '--login'], {
+      cwd: process.cwd(),
+      cols: 4000,
+      rows: 24,
+      env: { ...definedEnvironment(process.env), TERM: 'dumb' },
+      name: 'dumb',
+    });
+
+    this.timer = setTimeout(
+      () => {
+        this.error = phrase('service:account.authTimeout');
+        try {
+          this.process.kill();
+        } catch {}
+      },
+      options.timeoutMs ?? 10 * 60 * 1000,
+    );
+
+    let urlFound = false;
+    this.process.onData((text) => {
+      this.output = (this.output + text).slice(-16384);
+      const clean = this.output.replace(ansiSequences, '');
+      const link = /https:\/\/[^\s\x00-\x1f]+/.exec(clean);
+      if (link && !urlFound) {
+        urlFound = true;
+        found(link[0]);
+      } else if (urlFound) {
+        const trimmed = text.replace(ansiSequences, '').trim();
+        if (trimmed && /error|failed|invalid/i.test(trimmed)) reply(trimmed.slice(0, 300));
+      }
+    });
+
+    this.process.onExit(({ exitCode }) => {
+      clearTimeout(this.timer);
+      clearTimeout(this.enterTimer);
+      const succeeded = !this.cancelled && exitCode === 0;
+      if (!succeeded && !this.cancelled && !this.error) {
+        const clean = this.output.replace(ansiSequences, '').trim();
+        this.error = clean.slice(-300) || `agy acp --login exited with code ${exitCode}`;
+      }
+      if (!urlFound)
+        failed(
+          new Error(
+            typeof this.error === 'string' ? this.error : 'Login exited before printing URL.',
+          ),
+        );
+      exit(succeeded);
+    });
+  }
+
+  submit(code: string) {
+    const trimmed = code.trim();
+    if (!trimmed) return;
+    this.process.write(trimmed);
+    clearTimeout(this.enterTimer);
+    this.enterTimer = setTimeout(() => {
+      try {
+        this.process.write('\r');
+      } catch {}
+    }, 150);
+  }
+
+  cancel() {
+    this.cancelled = true;
+    clearTimeout(this.timer);
+    clearTimeout(this.enterTimer);
+    try {
+      this.process.kill();
+    } catch {}
   }
 }
 

@@ -68,7 +68,14 @@ save_var() {
   { grep -v "^$1=" "$CONFIG" || true; write_var "$1" "$2"; } > "$temp"
   mv -- "$temp" "$CONFIG"
 }
-dc() { docker compose --env-file "$CONFIG" -p "$PROJECT_NAME" -f "$COMPOSE" "$@"; }
+dc() {
+  local override="$ROOT/.local/compose.override.yml"
+  if [[ -f "$override" ]]; then
+    docker compose --env-file "$CONFIG" -p "$PROJECT_NAME" -f "$COMPOSE" -f "$override" "$@"
+  else
+    docker compose --env-file "$CONFIG" -p "$PROJECT_NAME" -f "$COMPOSE" "$@"
+  fi
+}
 load() {
   [[ -f "$CONFIG" ]] || fail "没有部署配置，请先执行 init 或 setup。" "Run init or setup first."
   # shellcheck disable=SC1090

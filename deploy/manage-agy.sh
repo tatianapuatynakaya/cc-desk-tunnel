@@ -18,8 +18,8 @@ usage() {
     [--data ABSOLUTE_PATH] [--control-port 8788]
     [--cert FULLCHAIN --key PRIVATE_KEY] [--url wss://DOMAIN/ws] [--token SECRET]
   agy-desk-tunnel login                      在容器内交互登录 Antigravity 账号（agy acp --login）
-  agy-desk-tunnel build|up|status|logs|stop|restart|uninstall|connection|summary
-  agy-desk-tunnel upgrade                    拉取最新代码、重建镜像并替换容器（保留数据与登录态）
+  agy-desk-tunnel pull|build|up|status|logs|stop|restart|uninstall|connection|summary
+  agy-desk-tunnel upgrade                    拉取最新代码与预构建镜像并替换容器（保留数据与登录态）
   agy-desk-tunnel token [SECRET]             更换服务凭据（省略时随机生成）并重启
   agy-desk-tunnel backup [FILE|DIRECTORY]    把全部数据存成一个 .tar.gz
   agy-desk-tunnel restore BACKUP [--yes]     用备份替换这套部署的数据，替换前先另存
@@ -124,6 +124,24 @@ build_image() {
   fi
   PROXY_IMAGE=agy-desk-tunnel:local dc build --pull
   save_image agy-desk-tunnel:local
+}
+pull_image() {
+  local version image
+  version="$(version_of)"
+  image="${AGY_DESK_TUNNEL_IMAGE:-ghcr.io/tatianapuatynakaya/agy-desk-tunnel}:${version:-latest}"
+  say "拉取预构建镜像 ${image}…" "Pulling prebuilt image ${image}…"
+  docker pull "$image" || return 1
+  save_image "$image"
+}
+prepare_image() {
+  case "${AGY_DESK_TUNNEL_BUILD:-auto}" in
+    1) build_image ;;
+    0) pull_image || fail "拉取预构建镜像失败（AGY_DESK_TUNNEL_BUILD=0 禁止本机构建）。" "Failed to pull prebuilt image." ;;
+    *) pull_image || {
+         say "未能拉取预构建镜像，改为本机构建…" "Could not pull prebuilt image; falling back to local build…" >&2
+         build_image
+       } ;;
+  esac
 }
 
 COMMAND_LINK="${AGY_DESK_TUNNEL_COMMAND:-/usr/local/bin/agy-desk-tunnel}"
@@ -274,7 +292,7 @@ case "$command" in
     fi
     load
     link_command
-    build_image
+    prepare_image
     dc up -d --no-build
     wait_healthy
     summary
@@ -363,8 +381,9 @@ esac
 load
 case "$command" in
   build) build_image ;;
+  pull) pull_image ;;
   up)
-    docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1 || build_image
+    docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1 || prepare_image
     dc up -d --no-build; wait_healthy ;;
   login)
     running || fail "容器未运行，请先执行 sudo $(self) up。" "Container is not running; run sudo $(self) up first."
@@ -381,8 +400,14 @@ case "$command" in
     fi
     say "程序版本 $(version_of)。" "Program version $(version_of)."
     link_command
-    build_image
+    previous="$PROXY_IMAGE"
+    prepare_image
     dc up -d --no-build; wait_healthy
+    if [[ "$previous" != "$PROXY_IMAGE" && "$previous" =~ ^(ghcr\.io/.+/agy-desk-tunnel:.+|agy-desk-tunnel:local)$ ]] \
+      && [[ "$(docker image inspect -f '{{.Id}}' "$previous" 2>/dev/null)" != "$(docker image inspect -f '{{.Id}}' "$PROXY_IMAGE" 2>/dev/null)" ]] \
+      && docker image rm "$previous" >/dev/null 2>&1; then
+      say "已删除替换下来的旧镜像 ${previous}。" "Removed replaced image ${previous}."
+    fi
     summary ;;
   summary) summary ;;
   token)
@@ -472,7 +497,7 @@ case "$command" in
     chmod 700 "$DATA_DIR"
     [[ "$(id -u)" != 0 ]] || chown -R 1000:1000 "$DATA_DIR"
     say "已还原（原数据另存于 ${safety}）。" "Restored (previous data saved to ${safety})."
-    docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1 || build_image
+    docker image inspect "$PROXY_IMAGE" >/dev/null 2>&1 || prepare_image
     dc up -d --no-build; wait_healthy
     summary ;;
   certificate|renew)

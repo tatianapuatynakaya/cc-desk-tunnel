@@ -1,0 +1,218 @@
+name: sync-antigravity
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: Rebuild and publish a release for the current upstream version even if already released
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-antigravity
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      UPSTREAM_REPO: sun168567/cc-desk-tunnel
+      TARGET_BRANCH: antigravity
+    steps:
+      - name: Check upstream latest release
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_TAG="$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')"
+          VERSION="${UPSTREAM_TAG#v}"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${UPSTREAM_TAG}" >/dev/null 2>&1; then
+            echo "already_released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_released=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Upstream latest: ${UPSTREAM_TAG}"
+
+      - name: Exit if already up to date
+        if: steps.check.outputs.already_released == 'true' && inputs.force_release != true
+        run: echo "Release ${{ steps.check.outputs.upstream_tag }} already published on ${{ github.repository }}."
+
+      - name: Checkout antigravity branch
+        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge upstream release tag into antigravity
+        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+
+          if git merge-base --is-ancestor "refs/tags/${UPSTREAM_TAG}" HEAD; then
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "${UPSTREAM_TAG} is already merged into ${TARGET_BRANCH}."
+            exit 0
+          fi
+
+          if git merge --no-edit "refs/tags/${UPSTREAM_TAG}"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "Merged ${UPSTREAM_TAG} cleanly."
+          else
+            CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort || true
+            TITLE="Auto-sync conflict with upstream ${UPSTREAM_TAG}"
+            BODY="$(cat <<EOF
+          @${{ github.repository_owner }}
+
+          Automatic merge of upstream \`${UPSTREAM_REPO}@${UPSTREAM_TAG}\` into \`${TARGET_BRANCH}\` hit merge conflicts and stopped safely. No release was published.
+
+          ### Conflicting files
+          \`\`\`
+          ${CONFLICTS:-unknown}
+          \`\`\`
+
+          ### How to resolve locally
+          \`\`\`bash
+          git fetch upstream
+          git checkout ${TARGET_BRANCH}
+          git merge ${UPSTREAM_TAG}
+          # resolve conflicts, run tests, then:
+          git push origin ${TARGET_BRANCH}
+          \`\`\`
+
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EOF
+          )"
+            EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')"
+            if [[ -n "$EXISTING" ]]; then
+              gh issue comment "$EXISTING" --repo "${GITHUB_REPOSITORY}" --body "$BODY"
+            else
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "$TITLE" --body "$BODY"
+            fi
+            exit 1
+          fi
+
+      - name: Setup Node 24
+        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies and verify Antigravity backend
+        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        id: verify
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          npm ci
+          if ! (npm run typecheck && node --test apps/server/test/antigravity.test.ts apps/server/test/config.test.ts apps/server/test/server.test.ts); then
+            TITLE="Auto-sync test failure on upstream ${UPSTREAM_TAG}"
+            BODY="@${{ github.repository_owner }} Automatic merge of \`${UPSTREAM_TAG}\` succeeded, but typecheck or server tests failed. No release was published.
+
+          Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            EXISTING="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[0].number // empty')"
+            if [[ -n "$EXISTING" ]]; then
+              gh issue comment "$EXISTING" --repo "${GITHUB_REPOSITORY}" --body "$BODY"
+            else
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "$TITLE" --body "$BODY"
+            fi
+            exit 1
+          fi
+
+      - name: Push merged antigravity branch
+        if: steps.merge.outputs.merged == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if ! git push origin "HEAD:${TARGET_BRANCH}"; then
+            echo "Warning: could not push branch (likely upstream changed .github/workflows/* which requires workflow scope)."
+            gh issue create --repo "${GITHUB_REPOSITORY}" \
+              --title "Auto-sync notice: branch push skipped for ${UPSTREAM_TAG}" \
+              --body "@${{ github.repository_owner }} Merged \`${UPSTREAM_TAG}\` passed tests and the Release is being published, but \`GITHUB_TOKEN\` cannot push upstream edits under \`.github/workflows/\`. Run \`git fetch upstream && git merge ${UPSTREAM_TAG} && git push origin ${TARGET_BRANCH}\` locally when convenient." || true
+          fi
+
+      - name: Package Antigravity server bundle and mirror Windows installer
+        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/release
+          SERVER_TAR="artifacts/release/cc-desk-tunnel-server-${VERSION}.tar.gz"
+          node scripts/package-server.mjs "${SERVER_TAR}"
+
+          # Mirror unmodified upstream Windows installer so Windows clients connected to 8788 can upgrade seamlessly too.
+          WIN_EXE="CC-Desk-Tunnel-Setup-${VERSION}-x64.exe"
+          gh release download "${UPSTREAM_TAG}" --repo "${UPSTREAM_REPO}" \
+            --pattern "${WIN_EXE}" --dir artifacts/release || echo "Warning: ${WIN_EXE} not found on upstream release"
+
+          # Generate release.json and SHA256SUMS matching apps/server/src/updates.ts expectations.
+          node - <<'NODE'
+          import { createHash } from 'node:crypto';
+          import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+
+          const dir = 'artifacts/release';
+          const version = JSON.parse(readFileSync('apps/desktop/package.json', 'utf8')).version;
+          const protocol = Number(/PROTOCOL_VERSION = (\d+)/.exec(readFileSync('packages/protocol/src/index.ts', 'utf8'))[1]);
+          const runtime = Number(readFileSync('deploy/docker/runtime-level', 'utf8').trim());
+          const commit = process.env.GITHUB_SHA ?? '';
+          const names = readdirSync(dir).filter((n) => n !== 'release.json' && n !== 'SHA256SUMS').sort();
+          const files = names.map((name) => ({
+            name,
+            size: statSync(join(dir, name)).size,
+            sha256: createHash('sha256').update(readFileSync(join(dir, name))).digest('hex'),
+          }));
+          writeFileSync(join(dir, 'release.json'), JSON.stringify({ version, protocol, runtime, commit, files }, null, 2) + '\n');
+          writeFileSync(join(dir, 'SHA256SUMS'), files.map((f) => `${f.sha256}  ${f.name}\n`).join(''));
+          console.log('Generated release.json for', version, 'with files:', names);
+          NODE
+
+      - name: Publish GitHub Release on fork
+        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES="Antigravity Desk Tunnel server release synced with upstream \`${UPSTREAM_REPO}@${UPSTREAM_TAG}\`.
+
+          - Contains the Antigravity CLI (\`agy acp\`) server adapter and matching Web UI.
+          - Compatible with the unmodified \`cc-desk-tunnel\` ${VERSION} Windows/macOS clients."
+          if gh release view "${UPSTREAM_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${UPSTREAM_TAG}" artifacts/release/* --repo "${GITHUB_REPOSITORY}" --clobber
+            gh release edit "${UPSTREAM_TAG}" --repo "${GITHUB_REPOSITORY}" --notes "${NOTES}"
+          else
+            gh release create "${UPSTREAM_TAG}" artifacts/release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Antigravity Desk Tunnel ${VERSION}" \
+              --notes "${NOTES}"
+          fi

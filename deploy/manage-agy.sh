@@ -338,7 +338,7 @@ case "$command" in
       write_var PROXY_TLS_KEY /data/tls/control.key
       write_var PROXY_CERT_NAME "$CERT_NAME"
       write_var PROXY_DATA_DIR /data/state
-      write_var PROXY_RELEASE_REPO none
+      write_var PROXY_RELEASE_REPO "${AGY_DESK_TUNNEL_REPO:-tatianapuatynakaya/cc-desk-tunnel}"
     } > "$DATA_DIR/config/service.env"
     PROJECT_NAME="agy-desk-tunnel-$(openssl rand -hex 4)"
     {

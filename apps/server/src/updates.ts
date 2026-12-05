@@ -23,6 +23,8 @@ export type UpdateOptions = {
   // owner/name of the GitHub repository whose releases are followed, and a read-only token while it is private.
   repository: string;
   token?: string;
+  // Skip installing @anthropic-ai/claude-code during in-app server upgrades (used by the Antigravity backend).
+  skipClaudeCli?: boolean;
   // Where upgraded programs are kept and the level of the runtime around this process; without both, a newer
   // release can only be reported.
   programDir?: string;
@@ -348,26 +350,28 @@ export class ServiceUpdates {
           options,
         );
         // The release names the Claude Code it was built against; the image's copy is used when it is that one.
-        const wanted = /^CLAUDE_VERSION=([\w.-]+)$/m.exec(
-          readFileSync(join(work, 'scripts/install-linux.sh'), 'utf8'),
-        )?.[1];
-        const bundled = await run(join(this.options.runtimeDir!, 'cli/bin/claude'), ['--version'])
-          .then((result) => result.stdout.split(' ')[0].trim())
-          .catch(() => '');
-        if (wanted && wanted !== bundled) {
-          step(phrase('service:update.installingClaude', { version: wanted }));
-          await run(
-            'npm',
-            [
-              'install',
-              '--global',
-              '--prefix',
-              join(work, 'cli'),
-              `@anthropic-ai/claude-code@${wanted}`,
-            ],
-            options,
-          );
-          await run(join(work, 'cli/bin/claude'), ['--version']);
+        if (!this.options.skipClaudeCli) {
+          const wanted = /^CLAUDE_VERSION=([\w.-]+)$/m.exec(
+            readFileSync(join(work, 'scripts/install-linux.sh'), 'utf8'),
+          )?.[1];
+          const bundled = await run(join(this.options.runtimeDir!, 'cli/bin/claude'), ['--version'])
+            .then((result) => result.stdout.split(' ')[0].trim())
+            .catch(() => '');
+          if (wanted && wanted !== bundled) {
+            step(phrase('service:update.installingClaude', { version: wanted }));
+            await run(
+              'npm',
+              [
+                'install',
+                '--global',
+                '--prefix',
+                join(work, 'cli'),
+                `@anthropic-ai/claude-code@${wanted}`,
+              ],
+              options,
+            );
+            await run(join(work, 'cli/bin/claude'), ['--version']);
+          }
         }
         await rm(target, { recursive: true, force: true });
         await rename(work, target);

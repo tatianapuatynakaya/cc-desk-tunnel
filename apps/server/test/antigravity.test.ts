@@ -241,7 +241,11 @@ test('environmentConfig accepts PROXY_ADAPTER=antigravity and clears AGY vars', 
   assert.equal(options.claude?.backend, 'antigravity');
   assert.equal(options.claude?.executable, '/custom/bin/agy');
   assert.equal(options.claude?.model, 'gemini-4-neon');
-  assert.equal(options.updates, undefined);
+  assert.equal(options.updates?.repository, 'tatianapuatynakaya/cc-desk-tunnel');
+  assert.equal(options.updates?.skipClaudeCli, true);
+
+  const disabled = environmentConfig({ ...env, PROXY_RELEASE_REPO: 'none' }, '/tmp/data');
+  assert.equal(disabled.options.updates, undefined);
 
   clearServiceVariables(env);
   assert.equal(env.AGY_PATH, undefined);

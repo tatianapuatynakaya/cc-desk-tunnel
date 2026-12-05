@@ -70,10 +70,14 @@ export function environmentConfig(env: NodeJS.ProcessEnv, defaultDataDir: string
       : undefined,
   };
   // Releases are followed only by a real service; the entry script of the image says where programs and runtime are.
-  if (native && !antigravity && env.PROXY_RELEASE_REPO !== 'none')
+  const releaseRepo =
+    env.PROXY_RELEASE_REPO ??
+    (antigravity ? 'tatianapuatynakaya/cc-desk-tunnel' : 'sun168567/cc-desk-tunnel');
+  if (native && releaseRepo !== 'none')
     options.updates = {
-      repository: env.PROXY_RELEASE_REPO ?? 'sun168567/cc-desk-tunnel',
+      repository: releaseRepo,
       token: env.PROXY_RELEASE_TOKEN || undefined,
+      skipClaudeCli: antigravity,
       programDir:
         env.PROXY_PROGRAM_DIR && env.PROXY_RUNTIME_DIR ? env.PROXY_PROGRAM_DIR : undefined,
       runtimeDir: env.PROXY_RUNTIME_DIR,

@@ -19,13 +19,16 @@ export function clearServiceVariables(env: NodeJS.ProcessEnv) {
         'CLAUDE_MODEL',
         'CLAUDE_SETTINGS_PATH',
         'CLAUDE_CONTEXT_RETENTION_DAYS',
+        'AGY_PATH',
+        'AGY_MODEL',
       ].includes(name)
     )
       delete env[name];
 }
 
 export function environmentConfig(env: NodeJS.ProcessEnv, defaultDataDir: string) {
-  const native = env.PROXY_ADAPTER === 'claude-code';
+  const antigravity = env.PROXY_ADAPTER === 'antigravity';
+  const native = env.PROXY_ADAPTER === 'claude-code' || antigravity;
   const reverseProxy = env.PROXY_TLS_MODE === 'reverse-proxy';
   if (env.PROXY_TLS_MODE && !['direct', 'reverse-proxy'].includes(env.PROXY_TLS_MODE))
     throw new Error('PROXY_TLS_MODE must be direct or reverse-proxy.');
@@ -58,15 +61,16 @@ export function environmentConfig(env: NodeJS.ProcessEnv, defaultDataDir: string
     allowedOrigins: env.PROXY_ORIGINS?.split(','),
     claude: native
       ? {
-          executable: env.CLAUDE_PATH ?? 'claude',
-          model: env.CLAUDE_MODEL,
-          settingsPath: env.CLAUDE_SETTINGS_PATH,
+          backend: antigravity ? 'antigravity' : 'claude-code',
+          executable: antigravity ? (env.AGY_PATH ?? 'agy') : (env.CLAUDE_PATH ?? 'claude'),
+          model: antigravity ? env.AGY_MODEL : env.CLAUDE_MODEL,
+          settingsPath: antigravity ? undefined : env.CLAUDE_SETTINGS_PATH,
           contextRetentionDays: retention,
         }
       : undefined,
   };
   // Releases are followed only by a real service; the entry script of the image says where programs and runtime are.
-  if (native && env.PROXY_RELEASE_REPO !== 'none')
+  if (native && !antigravity && env.PROXY_RELEASE_REPO !== 'none')
     options.updates = {
       repository: env.PROXY_RELEASE_REPO ?? 'sun168567/cc-desk-tunnel',
       token: env.PROXY_RELEASE_TOKEN || undefined,

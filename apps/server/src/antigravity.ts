@@ -1,0 +1,1074 @@
+import { spawn } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { createInterface } from 'node:readline';
+import type { McpHttpServerConfig } from '@anthropic-ai/claude-agent-sdk';
+import { phrase } from '@cc-desk-tunnel/i18n';
+import type {
+  AccountState,
+  Effort,
+  EventPayload,
+  NativeCapabilities,
+  NativeMetrics,
+  NativeSettings,
+  PermissionMode,
+  Session,
+} from '@cc-desk-tunnel/protocol';
+import { effortSchema } from '@cc-desk-tunnel/protocol';
+import { prepareNativeDirectory, sshPath } from './claude.ts';
+import type { ClaudeOptions, ClaudeRun } from './claude.ts';
+import type { Execution } from './device-terms.ts';
+import { said } from './errors.ts';
+import { definedEnvironment } from './native-terminal.ts';
+import { sessionPrompt } from './session-prompt.ts';
+import type { SessionMcpPrompt } from './session-prompt.ts';
+
+type JsonRecord = Record<string, unknown>;
+
+type AcpConfigOptionValue = {
+  value: string;
+  name?: string;
+  description?: string;
+};
+
+type AcpConfigOption = {
+  id: string;
+  name?: string;
+  category?: string;
+  type?: string;
+  currentValue?: string;
+  options?: AcpConfigOptionValue[];
+};
+
+type AcpAvailableCommand = {
+  name?: string;
+  description?: string;
+  input?: { hint?: string };
+};
+
+type AcpPermissionOption = {
+  optionId: string;
+  name?: string;
+  kind?: string;
+};
+
+type AcpSessionResult = {
+  sessionId?: string;
+  models?: {
+    availableModels?: Array<{ modelId: string; name?: string }>;
+    currentModelId?: string;
+  };
+  modes?: {
+    currentModeId?: string;
+    availableModes?: Array<{ id: string; name?: string; description?: string }>;
+  };
+  configOptions?: AcpConfigOption[];
+  _meta?: {
+    antigravity?: {
+      tier?: { name?: string; id?: string };
+    };
+  };
+};
+
+type AcpPromptUsage = {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  thoughtTokens?: number;
+  totalTokens?: number;
+};
+
+type AcpPromptResult = {
+  stopReason?: string;
+  usage?: AcpPromptUsage;
+};
+
+const AGY_SESSIONS_DIR = 'agy-sessions';
+
+function agySessionFile(dataDir: string, proxySessionId: string) {
+  return join(dataDir, AGY_SESSIONS_DIR, `${proxySessionId}.txt`);
+}
+
+export function readAgySessionId(dataDir: string, proxySessionId: string): string | undefined {
+  const path = agySessionFile(dataDir, proxySessionId);
+  if (!existsSync(path)) return undefined;
+  const value = readFileSync(path, 'utf8').trim();
+  return value || undefined;
+}
+
+export function writeAgySessionId(dataDir: string, proxySessionId: string, agySessionId: string) {
+  const dir = join(dataDir, AGY_SESSIONS_DIR);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(agySessionFile(dataDir, proxySessionId), `${agySessionId}\n`, { mode: 0o600 });
+}
+
+export function antigravityDeleteSession(dataDir: string, proxySessionId: string) {
+  rmSync(agySessionFile(dataDir, proxySessionId), { force: true });
+}
+
+export function antigravityInstructionsPath() {
+  return join(homedir(), '.gemini', 'GEMINI.md');
+}
+
+export function emptyAntigravitySettings(): NativeSettings {
+  return {
+    autoCompactEnabled: null,
+    autoCompactWindow: null,
+    alwaysThinkingEnabled: null,
+    showThinkingSummaries: null,
+    fastMode: null,
+    autoContinueAtUsageLimit: null,
+    switchModelsOnFlag: null,
+    autoMemoryEnabled: null,
+    fileCheckpointingEnabled: null,
+    promptCacheTtl: null,
+    language: null,
+    precomputeCompactionEnabled: null,
+    autoDreamEnabled: null,
+    subagentPromptCacheTtl: null,
+    fallbackModel: null,
+    askUserQuestionTimeout: null,
+    bashOutputMaxChars: null,
+    attribution: null,
+    includeGitInstructions: null,
+    enableArtifact: null,
+    toolSearch: null,
+    todoTools: null,
+    denyInsteadOfPrompting: null,
+    blockWritesOutsideWorkingDirectories: null,
+  };
+}
+
+export function mapProtocolModeToAcp(
+  mode: PermissionMode,
+  availableModes: string[] = ['default', 'accept-edits', 'plan'],
+): string {
+  if (mode === 'bypassPermissions')
+    return availableModes.includes('accept-edits') ? 'accept-edits' : 'default';
+  if (mode === 'acceptEdits')
+    return availableModes.includes('accept-edits') ? 'accept-edits' : 'default';
+  if (mode === 'plan') return availableModes.includes('plan') ? 'plan' : 'default';
+  if (mode === 'auto') {
+    if (availableModes.includes('auto')) return 'auto';
+    if (availableModes.includes('accept-edits')) return 'accept-edits';
+    return 'default';
+  }
+  return 'default';
+}
+
+export function mapAcpModeToProtocol(acpMode: string | undefined, bypass = false): PermissionMode {
+  if (bypass) return 'bypassPermissions';
+  switch (acpMode) {
+    case 'accept-edits':
+      return 'acceptEdits';
+    case 'plan':
+      return 'plan';
+    case 'auto':
+      return 'auto';
+    default:
+      return 'default';
+  }
+}
+
+function asEffort(value: string | undefined): Effort | undefined {
+  if (!value) return undefined;
+  const parsed = effortSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+export function mapAcpConfigToCapabilities(
+  configOptions: AcpConfigOption[] = [],
+  availableCommands: AcpAvailableCommand[] = [],
+  tierName?: string,
+  configuredModel?: string,
+): NativeCapabilities {
+  const modelOpt = configOptions.find((opt) => opt.id === 'model' || opt.category === 'model');
+  const effortOpt = configOptions.find(
+    (opt) => opt.id === 'thought_level' || opt.category === 'thought_level',
+  );
+  const supportedEffortLevels: Effort[] = (effortOpt?.options ?? [])
+    .map((o) => asEffort(o.value))
+    .filter((v): v is Effort => v !== undefined);
+
+  const models: NativeCapabilities['models'] = (modelOpt?.options ?? []).map((opt) => ({
+    value: opt.value,
+    displayName: opt.name ?? opt.value,
+    description: opt.description ?? '',
+    source: 'native' as const,
+    supportedEffortLevels,
+  }));
+
+  if (configuredModel && !models.some((m) => m.value === configuredModel)) {
+    models.unshift({
+      value: configuredModel,
+      displayName: configuredModel,
+      description: '',
+      source: 'configured',
+      supportedEffortLevels,
+    });
+  }
+
+  const commandDetails = availableCommands
+    .filter(
+      (cmd): cmd is AcpAvailableCommand & { name: string } =>
+        typeof cmd.name === 'string' && !!cmd.name,
+    )
+    .map((cmd) => ({
+      name: cmd.name.replace(/^\//, ''),
+      description: cmd.description ?? '',
+      argumentHint: cmd.input?.hint ?? '',
+    }));
+
+  return {
+    type: 'native.capabilities',
+    models,
+    account: {
+      subscriptionType: tierName || 'Antigravity',
+      apiProvider: 'antigravity',
+    },
+    commands: commandDetails.map((c) => c.name),
+    commandDetails,
+  };
+}
+
+export function extractToolOutput(update: JsonRecord): { output: string; exitCode: number | null } {
+  const rawOutput = update.rawOutput;
+  let exitCode: number | null = null;
+  if (rawOutput && typeof rawOutput === 'object') {
+    const record = rawOutput as JsonRecord;
+    if (typeof record.exit_code === 'number') exitCode = record.exit_code;
+    else if (typeof record.exitCode === 'number') exitCode = record.exitCode;
+    if (typeof record.output === 'string') return { output: record.output, exitCode };
+    if (typeof record.error === 'string') return { output: record.error, exitCode };
+  }
+  if (Array.isArray(update.content)) {
+    const texts: string[] = [];
+    for (const entry of update.content) {
+      if (!entry || typeof entry !== 'object') continue;
+      const item = entry as JsonRecord;
+      if (item.type === 'text' && typeof item.text === 'string') {
+        texts.push(item.text);
+      } else if (item.type === 'content' && item.content && typeof item.content === 'object') {
+        const inner = item.content as JsonRecord;
+        if (inner.type === 'text' && typeof inner.text === 'string') texts.push(inner.text);
+      } else if (item.type === 'diff' && typeof item.path === 'string') {
+        texts.push(`Updated ${item.path}`);
+      }
+    }
+    if (texts.length) return { output: texts.join('\n'), exitCode };
+  }
+  if (typeof rawOutput === 'string') return { output: rawOutput, exitCode };
+  if (rawOutput !== undefined) return { output: JSON.stringify(rawOutput, null, 2), exitCode };
+  return { output: '', exitCode };
+}
+
+function buildAgySystemPrompt(
+  projectPath: string,
+  sessionId: string,
+  execution?: Execution,
+  help?: string,
+  mcp?: SessionMcpPrompt,
+) {
+  const base = sessionPrompt(projectPath, sessionId, execution, help, mcp);
+  return [
+    base,
+    '',
+    '## Antigravity tool mapping',
+    'Your shell execution tool is `run_command` (equivalent to the Bash tool referenced above). Use `run_command` to run `ssh`, `scp`, `sftp`, `devices`, and `forward` against the user computers.',
+  ].join('\n');
+}
+
+function toAcpMcpServers(mcpServers?: Record<string, McpHttpServerConfig>) {
+  if (!mcpServers) return [];
+  return Object.entries(mcpServers).map(([name, cfg]) => ({
+    name,
+    type: 'http',
+    url: cfg.url,
+    headers: Object.entries(cfg.headers ?? {}).map(([headerName, value]) => ({
+      name: headerName,
+      value,
+    })),
+  }));
+}
+
+type PendingCall = {
+  resolve: (result: unknown) => void;
+  reject: (error: Error) => void;
+};
+
+export class AgyAcpClient {
+  private proc: ChildProcessWithoutNullStreams;
+  private nextId = 1;
+  private pending = new Map<number, PendingCall>();
+  private closed = false;
+  stderr = '';
+  onUpdate?: (sessionId: string, update: JsonRecord) => void;
+  onPermission?: (params: {
+    sessionId: string;
+    toolCall?: JsonRecord;
+    options?: AcpPermissionOption[];
+  }) => Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }>;
+
+  constructor(
+    executable: string,
+    args: string[],
+    options: { cwd: string; env: Record<string, string> },
+  ) {
+    this.proc = spawn(executable, args, {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable) ? { shell: true } : {}),
+    });
+    this.proc.stderr.on('data', (chunk: Buffer) => {
+      this.stderr = (this.stderr + chunk.toString('utf8')).slice(-8192);
+    });
+    const rl = createInterface({ input: this.proc.stdout });
+    rl.on('line', (line) => {
+      if (!line.trim()) return;
+      let msg: JsonRecord;
+      try {
+        msg = JSON.parse(line) as JsonRecord;
+      } catch {
+        return;
+      }
+      if (typeof msg.id === 'number' && this.pending.has(msg.id) && !('method' in msg)) {
+        const entry = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        if (msg.error) {
+          const errObj = msg.error as JsonRecord;
+          const code = errObj.code !== undefined ? `[${errObj.code}] ` : '';
+          entry.reject(new Error(`${code}${String(errObj.message ?? JSON.stringify(errObj))}`));
+        } else {
+          entry.resolve(msg.result);
+        }
+        return;
+      }
+      if (msg.method === 'session/update') {
+        const params = (msg.params ?? {}) as JsonRecord;
+        const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+        const update = (params.update ?? {}) as JsonRecord;
+        this.onUpdate?.(sessionId, update);
+        return;
+      }
+      if (msg.method === 'session/request_permission' && msg.id !== undefined) {
+        const requestId = msg.id;
+        const params = (msg.params ?? {}) as {
+          sessionId: string;
+          toolCall?: JsonRecord;
+          options?: AcpPermissionOption[];
+        };
+        void (async () => {
+          try {
+            const result = this.onPermission
+              ? await this.onPermission(params)
+              : { outcome: { outcome: 'cancelled' as const } };
+            this.write({ id: requestId, result });
+          } catch {
+            this.write({ id: requestId, result: { outcome: { outcome: 'cancelled' } } });
+          }
+        })();
+      }
+    });
+    const rejectAll = (reason: Error) => {
+      this.closed = true;
+      for (const entry of this.pending.values()) entry.reject(reason);
+      this.pending.clear();
+    };
+    this.proc.on('error', (error) => rejectAll(error));
+    this.proc.on('exit', (code, signal) => {
+      rejectAll(
+        new Error(
+          this.stderr.trim() ||
+            `Antigravity ACP exited (${signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`}).`,
+        ),
+      );
+    });
+  }
+
+  private write(payload: JsonRecord) {
+    if (this.closed || this.proc.stdin.destroyed) return;
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
+  }
+
+  call<T = unknown>(method: string, params?: JsonRecord): Promise<T> {
+    if (this.closed) return Promise.reject(new Error('Antigravity ACP process is closed.'));
+    return new Promise<T>((resolve, reject) => {
+      const id = this.nextId++;
+      this.pending.set(id, {
+        resolve: (value) => resolve(value as T),
+        reject,
+      });
+      this.write({ id, method, ...(params !== undefined ? { params } : {}) });
+    });
+  }
+
+  notify(method: string, params?: JsonRecord) {
+    this.write({ method, ...(params !== undefined ? { params } : {}) });
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.proc.stdin.end();
+    } catch {}
+    try {
+      this.proc.kill('SIGTERM');
+    } catch {}
+    setTimeout(() => {
+      try {
+        if (!this.proc.killed) this.proc.kill('SIGKILL');
+      } catch {}
+    }, 2000).unref();
+  }
+}
+
+let cachedCapabilities: {
+  models: NativeCapabilities['models'];
+  tierName?: string;
+  commands: AcpAvailableCommand[];
+} | null = null;
+
+function buildSpawnEnv(options: ClaudeOptions, run?: Pick<ClaudeRun, 'ssh'>) {
+  return {
+    ...definedEnvironment(process.env),
+    ...options.environment,
+    ...(run?.ssh ? sshPath(run.ssh, process.env.PATH) : {}),
+  };
+}
+
+export async function runAntigravity(
+  options: ClaudeOptions,
+  run: ClaudeRun,
+): Promise<'completed' | 'failed' | 'cancelled'> {
+  const cwd = prepareNativeDirectory(options, run.dataDir, run.nativeRoot);
+  const savedAgyId = run.resume ? readAgySessionId(run.dataDir, run.sessionId) : undefined;
+  if (run.resume && !savedAgyId) {
+    run.emit({
+      type: 'run.error',
+      code: 'native_context_missing',
+      ...said(phrase('service:run.contextMissing')),
+    });
+    return 'failed';
+  }
+
+  const bypass = run.permissionMode === 'bypassPermissions';
+  const acpMcps = toAcpMcpServers(run.mcpServers);
+  const args = [
+    'acp',
+    ...(bypass ? ['--dangerously-skip-permissions'] : []),
+    ...(acpMcps.length ? ['--process-per-session'] : []),
+    ...(options.help ? ['--add-dir', options.help] : []),
+  ];
+
+  const client = new AgyAcpClient(options.executable, args, {
+    cwd,
+    env: buildSpawnEnv(options, run),
+  });
+
+  const tools = new Map<string, { id: string; name: string; finished: boolean; denied: boolean }>();
+  let messageId: string = randomUUID();
+  let agySessionId = savedAgyId ?? '';
+  let currentModel = run.model ?? options.model ?? '';
+  let currentEffort: Effort | null = run.effort ?? null;
+  let currentMode: PermissionMode = run.permissionMode;
+  let latestConfigOptions: AcpConfigOption[] = [];
+  let latestCommands: AcpAvailableCommand[] = cachedCapabilities?.commands ?? [];
+  let tierName = cachedCapabilities?.tierName;
+  const contextState: { latest: { used: number; size: number } | null } = { latest: null };
+  let totalUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+  };
+  let turnFailed = false;
+  let failure: Error | undefined;
+
+  const ensureTool = (toolId: string, name: string, rawInput: unknown) => {
+    const existing = tools.get(toolId);
+    const inputText =
+      typeof rawInput === 'string' ? rawInput : JSON.stringify(rawInput ?? {}, null, 2);
+    if (existing) {
+      if (rawInput !== undefined) run.emit({ type: 'tool.input', toolId, input: inputText });
+      return existing;
+    }
+    const created = { id: toolId, name, finished: false, denied: false };
+    tools.set(toolId, created);
+    run.emit({
+      type: 'tool.requested',
+      toolId,
+      name,
+      input: inputText,
+      target: 'Linux',
+    });
+    return created;
+  };
+
+  const emitCapabilities = () => {
+    const caps = mapAcpConfigToCapabilities(
+      latestConfigOptions,
+      latestCommands,
+      tierName,
+      options.model,
+    );
+    cachedCapabilities = {
+      models: caps.models,
+      tierName,
+      commands: latestCommands,
+    };
+    run.emit(caps);
+  };
+
+  client.onUpdate = (_sid, update) => {
+    const kind = String(update.sessionUpdate ?? '');
+    if (kind === 'agent_message_chunk') {
+      const content = update.content as JsonRecord | undefined;
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        run.emit({ type: 'text.delta', messageId, text: content.text });
+      }
+      return;
+    }
+    if (kind === 'agent_thought_chunk') {
+      const content = update.content as JsonRecord | undefined;
+      if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
+        run.emit({ type: 'thinking.delta', messageId, text: content.text });
+      }
+      return;
+    }
+    if (kind === 'tool_call') {
+      const toolId = String(update.toolCallId ?? randomUUID());
+      const name = String(update.name ?? update.title ?? 'tool');
+      ensureTool(toolId, name, update.rawInput ?? update.args ?? {});
+      return;
+    }
+    if (kind === 'tool_call_update') {
+      const toolId = String(update.toolCallId ?? '');
+      if (!toolId) return;
+      const name = String(update.name ?? update.title ?? tools.get(toolId)?.name ?? 'tool');
+      const tool = ensureTool(toolId, name, update.rawInput ?? update.args);
+      const status = String(update.status ?? '');
+      if (['completed', 'failed', 'cancelled', 'denied'].includes(status) && !tool.finished) {
+        tool.finished = true;
+        const { output, exitCode } = extractToolOutput(update);
+        const mappedStatus: 'completed' | 'failed' | 'denied' | 'cancelled' = tool.denied
+          ? 'denied'
+          : status === 'failed'
+            ? 'failed'
+            : status === 'cancelled'
+              ? 'cancelled'
+              : status === 'denied'
+                ? 'denied'
+                : 'completed';
+        run.emit({
+          type: 'tool.result',
+          toolId,
+          status: mappedStatus,
+          output,
+          exitCode,
+        });
+      }
+      return;
+    }
+    if (kind === 'session_info_update') {
+      const title = typeof update.title === 'string' ? update.title.trim() : '';
+      if (title) run.emit({ type: 'native.title', title: title.slice(0, 120) });
+      return;
+    }
+    if (kind === 'usage_update') {
+      const used = Number(update.used);
+      const size = Number(update.size);
+      if (Number.isFinite(used) && Number.isFinite(size) && size > 0) {
+        contextState.latest = { used, size };
+      }
+      return;
+    }
+    if (kind === 'available_commands_update') {
+      if (Array.isArray(update.availableCommands)) {
+        latestCommands = update.availableCommands as AcpAvailableCommand[];
+        if (latestConfigOptions.length) emitCapabilities();
+      }
+      return;
+    }
+    if (kind === 'config_option_update') {
+      if (Array.isArray(update.configOptions)) {
+        latestConfigOptions = update.configOptions as AcpConfigOption[];
+        const modeOpt = latestConfigOptions.find((c) => c.id === 'mode' || c.category === 'mode');
+        if (modeOpt?.currentValue) {
+          const nextMode = mapAcpModeToProtocol(modeOpt.currentValue, bypass);
+          if (nextMode !== currentMode) {
+            currentMode = nextMode;
+            run.emit({ type: 'native.mode', permissionMode: nextMode });
+          }
+        }
+      }
+    }
+  };
+
+  client.onPermission = async ({ toolCall, options: permOptions = [] }) => {
+    const toolId = String(toolCall?.toolCallId ?? randomUUID());
+    const name = String(toolCall?.name ?? toolCall?.title ?? 'tool');
+    const tool = ensureTool(toolId, name, toolCall?.rawInput ?? toolCall?.args ?? {});
+    const decision = await run.approve(toolId, 'approval');
+    if (run.signal.aborted) {
+      return { outcome: { outcome: 'cancelled' } };
+    }
+    if (decision.allowed) {
+      const allowOpt =
+        permOptions.find((o) => o.kind === 'allow_once') ??
+        permOptions.find((o) => String(o.kind ?? '').startsWith('allow')) ??
+        permOptions[0];
+      return { outcome: { outcome: 'selected', optionId: allowOpt?.optionId ?? 'allow' } };
+    }
+    tool.denied = true;
+    const rejectOpt =
+      permOptions.find((o) => o.kind === 'reject_once') ??
+      permOptions.find((o) => String(o.kind ?? '').startsWith('reject')) ??
+      permOptions.at(-1);
+    return { outcome: { outcome: 'selected', optionId: rejectOpt?.optionId ?? 'deny' } };
+  };
+
+  const onAbort = () => {
+    if (agySessionId) client.notify('session/cancel', { sessionId: agySessionId });
+    setTimeout(() => client.close(), 1500).unref();
+  };
+  run.signal.addEventListener('abort', onAbort, { once: true });
+  if (run.signal.aborted) onAbort();
+
+  try {
+    const init = await client.call<{
+      agentInfo?: { name?: string; version?: string };
+    }>('initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'cc-desk-tunnel', version: '0.3.25' },
+      clientCapabilities: {},
+    });
+
+    const appendPrompt = buildAgySystemPrompt(
+      run.projectPath,
+      run.sessionId,
+      run.execution,
+      options.help,
+      run.mcpPrompt,
+    );
+    const sessionMeta = {
+      antigravity: {
+        systemPrompt: { append: appendPrompt },
+      },
+    };
+
+    const sessionRes = savedAgyId
+      ? await client.call<AcpSessionResult>('session/resume', {
+          sessionId: savedAgyId,
+          cwd,
+          mcpServers: acpMcps,
+          _meta: sessionMeta,
+        })
+      : await client.call<AcpSessionResult>('session/new', {
+          cwd,
+          mcpServers: acpMcps,
+          _meta: sessionMeta,
+        });
+
+    agySessionId = sessionRes.sessionId || savedAgyId || '';
+    if (!agySessionId) throw new Error('Antigravity ACP did not return a sessionId.');
+    writeAgySessionId(run.dataDir, run.sessionId, agySessionId);
+
+    latestConfigOptions = sessionRes.configOptions ?? [];
+    tierName = sessionRes._meta?.antigravity?.tier?.name ?? tierName;
+
+    // Apply requested model, effort, and mode before starting the turn.
+    const desiredModel = run.model ?? options.model ?? undefined;
+    if (desiredModel) {
+      const modelOpt = latestConfigOptions.find((c) => c.id === 'model' || c.category === 'model');
+      if (modelOpt && modelOpt.currentValue !== desiredModel) {
+        const setRes = await client
+          .call<{ configOptions?: AcpConfigOption[] }>('session/set_config_option', {
+            sessionId: agySessionId,
+            configId: modelOpt.id,
+            value: desiredModel,
+          })
+          .catch(() => undefined);
+        if (setRes?.configOptions) latestConfigOptions = setRes.configOptions;
+      }
+    }
+
+    if (run.effort) {
+      const effortOpt = latestConfigOptions.find(
+        (c) => c.id === 'thought_level' || c.category === 'thought_level',
+      );
+      if (
+        effortOpt &&
+        effortOpt.currentValue !== run.effort &&
+        (effortOpt.options ?? []).some((o) => o.value === run.effort)
+      ) {
+        const setRes = await client
+          .call<{ configOptions?: AcpConfigOption[] }>('session/set_config_option', {
+            sessionId: agySessionId,
+            configId: effortOpt.id,
+            value: run.effort,
+          })
+          .catch(() => undefined);
+        if (setRes?.configOptions) latestConfigOptions = setRes.configOptions;
+      }
+    }
+
+    const modeOpt = latestConfigOptions.find((c) => c.id === 'mode' || c.category === 'mode');
+    const availableModes = modeOpt?.options?.map((o) => o.value) ??
+      sessionRes.modes?.availableModes?.map((m) => m.id) ?? ['default', 'accept-edits', 'plan'];
+    const desiredAcpMode = mapProtocolModeToAcp(run.permissionMode, availableModes);
+    if (modeOpt && modeOpt.currentValue !== desiredAcpMode) {
+      const setRes = await client
+        .call<{ configOptions?: AcpConfigOption[] }>('session/set_config_option', {
+          sessionId: agySessionId,
+          configId: modeOpt.id,
+          value: desiredAcpMode,
+        })
+        .catch(() => undefined);
+      if (setRes?.configOptions) latestConfigOptions = setRes.configOptions;
+    }
+
+    const activeModelOpt = latestConfigOptions.find(
+      (c) => c.id === 'model' || c.category === 'model',
+    );
+    const activeEffortOpt = latestConfigOptions.find(
+      (c) => c.id === 'thought_level' || c.category === 'thought_level',
+    );
+    const activeModeOpt = latestConfigOptions.find((c) => c.id === 'mode' || c.category === 'mode');
+
+    currentModel =
+      activeModelOpt?.currentValue ?? sessionRes.models?.currentModelId ?? currentModel;
+    currentEffort = asEffort(activeEffortOpt?.currentValue) ?? currentEffort;
+    currentMode = mapAcpModeToProtocol(
+      activeModeOpt?.currentValue ?? sessionRes.modes?.currentModeId,
+      bypass,
+    );
+
+    run.emit({
+      type: 'native.session',
+      nativeSessionId: agySessionId,
+      model: currentModel,
+      version: init.agentInfo?.version ?? '',
+      requestedPermissionMode: run.permissionMode,
+      permissionMode: currentMode,
+      requestedEffort: run.effort,
+      effort: currentEffort,
+    });
+    emitCapabilities();
+
+    for await (const userMessage of run.input.stream()) {
+      if (run.signal.aborted) break;
+      const turnStartedAt = Date.now();
+      messageId = randomUUID();
+      const promptContent =
+        typeof userMessage.message.content === 'string'
+          ? userMessage.message.content
+          : JSON.stringify(userMessage.message.content);
+
+      // Mark message received as soon as we submit it to ACP.
+      run.input.observe({
+        type: 'assistant',
+        user_message_uuid: userMessage.uuid,
+      } as never);
+
+      const promptResult = await client.call<AcpPromptResult>('session/prompt', {
+        sessionId: agySessionId,
+        prompt: [{ type: 'text', text: promptContent }],
+      });
+
+      const turnUsage = promptResult.usage;
+      const outTokens = turnUsage?.outputTokens ?? 0;
+      if (turnUsage) {
+        totalUsage = {
+          inputTokens: totalUsage.inputTokens + (turnUsage.inputTokens ?? 0),
+          outputTokens: totalUsage.outputTokens + outTokens,
+          cacheReadTokens: totalUsage.cacheReadTokens + (turnUsage.cachedReadTokens ?? 0),
+          cacheWriteTokens: totalUsage.cacheWriteTokens + (turnUsage.cachedWriteTokens ?? 0),
+        };
+      }
+
+      run.turnEnded({
+        messageId: userMessage.uuid,
+        startedAt: turnStartedAt,
+        endedAt: Date.now(),
+        requests: 1,
+        outputTokens: outTokens,
+        promptIds: [],
+        background: false,
+      });
+
+      const nowIso = new Date().toISOString();
+      const ctx = contextState.latest;
+      const contextPayload: NativeMetrics['context'] = ctx
+        ? {
+            model: currentModel || 'antigravity',
+            usedTokens: ctx.used,
+            windowTokens: ctx.size,
+            percentage: Math.min(100, Math.round((ctx.used / ctx.size) * 1000) / 10),
+            measuredAt: nowIso,
+            categories: [
+              { name: 'Used', tokens: ctx.used, kind: 'used' },
+              {
+                name: 'Free',
+                tokens: Math.max(0, ctx.size - ctx.used),
+                kind: 'free',
+              },
+            ],
+          }
+        : null;
+
+      run.emit({
+        type: 'native.metrics',
+        context: contextPayload,
+        usage: {
+          costUsd: null,
+          inputTokens: totalUsage.inputTokens,
+          outputTokens: totalUsage.outputTokens,
+          cacheReadTokens: totalUsage.cacheReadTokens,
+          cacheWriteTokens: totalUsage.cacheWriteTokens,
+          measuredAt: nowIso,
+        },
+      });
+
+      const syntheticResult = {
+        type: 'result',
+        is_error: promptResult.stopReason === 'error',
+        user_message_uuid: userMessage.uuid,
+      } as never;
+      run.input.observe(syntheticResult);
+      if (promptResult.stopReason === 'error') turnFailed = true;
+      if (run.input.endTurn(syntheticResult, false)) {
+        run.input.close();
+        break;
+      }
+    }
+  } catch (error) {
+    failure = error instanceof Error ? error : new Error('Antigravity ACP run failed.');
+  } finally {
+    run.controls.refresh = undefined;
+    run.controls.stopTask = undefined;
+    run.controls.backgroundTask = undefined;
+    run.controls.setMcpServers = undefined;
+    run.input.close();
+    run.signal.removeEventListener('abort', onAbort);
+    client.close();
+  }
+
+  if (agySessionId) {
+    run.emit({
+      type: 'native.context',
+      nativeSessionId: agySessionId,
+      persisted: true,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  for (const tool of tools.values()) {
+    if (!tool.finished) {
+      const { message: output, phrase: note } = said(phrase('service:tool.endedUnknown'));
+      run.emit({
+        type: 'tool.result',
+        toolId: tool.id,
+        status: 'unknown',
+        output,
+        phrase: note,
+        exitCode: null,
+      });
+    }
+  }
+
+  if (run.signal.aborted) return 'cancelled';
+  if (failure || turnFailed) {
+    run.emit({
+      type: 'run.error',
+      code: 'cli_process_failed',
+      message:
+        failure?.message ?? (client.stderr.trim() || 'Antigravity ACP exited with an error.'),
+    });
+    return 'failed';
+  }
+  return 'completed';
+}
+
+export async function readAntigravityStatus(
+  options: ClaudeOptions,
+  dataDir: string,
+  nativeRoot: string,
+  sessionId: string,
+  signal: AbortSignal,
+  { previous = null }: { previous?: NativeMetrics['usage'] } = {},
+): Promise<EventPayload[]> {
+  const cwd = prepareNativeDirectory(options, dataDir, nativeRoot);
+  const client = new AgyAcpClient(options.executable, ['acp'], {
+    cwd,
+    env: buildSpawnEnv(options),
+  });
+  const timer = setTimeout(() => client.close(), 15_000);
+  const onAbort = () => client.close();
+  signal.addEventListener('abort', onAbort, { once: true });
+  let commands: AcpAvailableCommand[] = [];
+  client.onUpdate = (_sid, update) => {
+    if (
+      update.sessionUpdate === 'available_commands_update' &&
+      Array.isArray(update.availableCommands)
+    ) {
+      commands = update.availableCommands as AcpAvailableCommand[];
+    }
+  };
+  try {
+    await client.call('initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'cc-desk-tunnel', version: '0.3.25' },
+      clientCapabilities: {},
+    });
+    const saved = readAgySessionId(dataDir, sessionId);
+    const res = saved
+      ? await client.call<AcpSessionResult>('session/resume', {
+          sessionId: saved,
+          cwd,
+          mcpServers: [],
+        })
+      : await client.call<AcpSessionResult>('session/new', { cwd, mcpServers: [] });
+    if (!saved && res.sessionId) {
+      await client.call('session/close', { sessionId: res.sessionId }).catch(() => {});
+    }
+    const caps = mapAcpConfigToCapabilities(
+      res.configOptions ?? [],
+      commands,
+      res._meta?.antigravity?.tier?.name,
+      options.model,
+    );
+    cachedCapabilities = {
+      models: caps.models,
+      tierName: res._meta?.antigravity?.tier?.name,
+      commands,
+    };
+    const metrics: NativeMetrics = {
+      type: 'native.metrics',
+      context: null,
+      usage: previous,
+    };
+    return [caps, metrics];
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+    client.close();
+  }
+}
+
+export async function antigravityAccountStatus(
+  options: ClaudeOptions,
+): Promise<Omit<AccountState, 'login' | 'notice'>> {
+  const client = new AgyAcpClient(options.executable, ['acp'], {
+    cwd: process.cwd(),
+    env: buildSpawnEnv(options),
+  });
+  const timer = setTimeout(() => client.close(), 10_000);
+  try {
+    await client.call('initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'cc-desk-tunnel', version: '0.3.25' },
+      clientCapabilities: {},
+    });
+    await client.call('session/list', {});
+    return {
+      loggedIn: true,
+      authMethod: process.env.GEMINI_API_KEY ? 'gemini-api-key' : 'antigravity',
+      subscriptionType: cachedCapabilities?.tierName ?? 'Antigravity',
+    };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : '';
+    if (msg.includes('-32000') || /auth/i.test(msg)) {
+      return { loggedIn: false };
+    }
+    return { loggedIn: false };
+  } finally {
+    clearTimeout(timer);
+    client.close();
+  }
+}
+
+export async function antigravityForkSession(
+  options: ClaudeOptions,
+  dataDir: string,
+  nativeRoot: string,
+  sourceProxyId: string,
+  targetProxyId: string,
+): Promise<boolean> {
+  const sourceAgyId = readAgySessionId(dataDir, sourceProxyId);
+  if (!sourceAgyId) return false;
+  const cwd = prepareNativeDirectory(options, dataDir, nativeRoot);
+  const client = new AgyAcpClient(options.executable, ['acp'], {
+    cwd,
+    env: buildSpawnEnv(options),
+  });
+  const timer = setTimeout(() => client.close(), 15_000);
+  try {
+    await client.call('initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'cc-desk-tunnel', version: '0.3.25' },
+      clientCapabilities: {},
+    });
+    const forked = await client.call<AcpSessionResult>('session/fork', {
+      sessionId: sourceAgyId,
+      cwd,
+      mcpServers: [],
+    });
+    if (!forked.sessionId) return false;
+    writeAgySessionId(dataDir, targetProxyId, forked.sessionId);
+    return true;
+  } finally {
+    clearTimeout(timer);
+    client.close();
+  }
+}
+
+export function antigravityPrepareTerminal(
+  options: ClaudeOptions,
+  dataDir: string,
+  nativeRoot: string,
+  session: Session,
+  {
+    execution,
+    mcpPrompt,
+  }: {
+    execution?: Execution;
+    mcpPrompt?: SessionMcpPrompt;
+  },
+): { cwd: string; args: string[] } {
+  const cwd = prepareNativeDirectory(options, dataDir, nativeRoot);
+  const promptText = buildAgySystemPrompt(
+    session.projectPath,
+    session.id,
+    execution,
+    options.help,
+    mcpPrompt,
+  );
+  // Interactive `agy` reads AGENTS.md from its working directory.
+  writeFileSync(join(cwd, 'AGENTS.md'), `${promptText}\n`, { mode: 0o600 });
+
+  const agySessionId = readAgySessionId(dataDir, session.id);
+  const args: string[] = [];
+  if (agySessionId) args.push('--conversation', agySessionId);
+  if (session.permissionMode === 'bypassPermissions') {
+    args.push('--dangerously-skip-permissions');
+  } else if (session.permissionMode !== 'default') {
+    const mode = mapProtocolModeToAcp(session.permissionMode, [
+      'default',
+      'accept-edits',
+      'auto',
+      'plan',
+    ]);
+    if (mode !== 'default') args.push('--mode', mode);
+  }
+  const model = session.model ?? options.model;
+  if (model) args.push('--model', model);
+  if (session.effort) args.push('--effort', session.effort);
+  if (options.help) args.push('--add-dir', options.help);
+  return { cwd, args };
+}

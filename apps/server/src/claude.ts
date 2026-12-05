@@ -61,6 +61,7 @@ function thinkingShown() {
 }
 
 export type ClaudeOptions = {
+  backend?: 'claude-code' | 'antigravity';
   executable: string;
   model?: string;
   settingsPath?: string;

@@ -1,0 +1,74 @@
+FROM ubuntu:24.04 AS base
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl wget openssl openssh-client openssh-sftp-server git rsync \
+    bash tini tar xz-utils unzip zip jq ripgrep file less vim-tiny \
+    python3 python3-pip python3-venv build-essential pkg-config \
+    procps lsof iproute2 dnsutils netcat-openbsd sqlite3 \
+    && rm -rf /var/lib/apt/lists/*
+RUN userdel -r ubuntu && useradd --uid 1000 --create-home --shell /bin/bash ccdesktunnel
+
+FROM base AS build
+ARG NODE_VERSION=v24.22.2
+RUN install -d -o ccdesktunnel -g ccdesktunnel /app
+USER ccdesktunnel
+# Install pinned Node 24 runtime and official Antigravity CLI (`agy`).
+RUN set -euo pipefail \
+    && RUNTIME=/home/ccdesktunnel/runtime \
+    && mkdir -p "$RUNTIME/cli/bin" \
+    && case "$(uname -m)" in x86_64) ARCH=x64 ;; aarch64) ARCH=arm64 ;; *) echo "Unsupported arch" >&2; exit 1 ;; esac \
+    && TEMP="$(mktemp -d)" \
+    && trap 'rm -rf -- "$TEMP"' EXIT \
+    && ARCHIVE="node-$NODE_VERSION-linux-$ARCH.tar.xz" \
+    && curl --connect-timeout 20 --max-time 300 -fsSL "https://nodejs.org/dist/$NODE_VERSION/$ARCHIVE" -o "$TEMP/$ARCHIVE" \
+    && curl --connect-timeout 20 --max-time 60 -fsSL "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt" -o "$TEMP/checksums" \
+    && (cd "$TEMP" && grep "  $ARCHIVE$" checksums | sha256sum -c -) \
+    && tar -xJf "$TEMP/$ARCHIVE" -C "$TEMP" \
+    && mv -- "$TEMP/node-$NODE_VERSION-linux-$ARCH" "$RUNTIME/node" \
+    && curl -fsSL https://antigravity.google/cli/install.sh -o "$TEMP/install-agy.sh" \
+    && bash "$TEMP/install-agy.sh" -d "$RUNTIME/cli/bin" \
+    && "$RUNTIME/cli/bin/agy" --version
+ENV PATH=/home/ccdesktunnel/runtime/node/bin:$PATH
+WORKDIR /app
+COPY --chown=ccdesktunnel:ccdesktunnel package.json package-lock.json ./
+COPY --chown=ccdesktunnel:ccdesktunnel apps/server/package.json apps/server/package.json
+COPY --chown=ccdesktunnel:ccdesktunnel apps/desktop/package.json apps/desktop/package.json
+COPY --chown=ccdesktunnel:ccdesktunnel packages/i18n/package.json packages/i18n/package.json
+COPY --chown=ccdesktunnel:ccdesktunnel packages/protocol/package.json packages/protocol/package.json
+RUN install() { npm ci --omit=dev --workspace=@cc-desk-tunnel/server --workspace=@cc-desk-tunnel/protocol; } \
+    && { install || { sleep 20 && install; }; } \
+    && npm cache clean --force
+COPY --chown=ccdesktunnel:ccdesktunnel apps/server/src apps/server/src
+COPY --chown=ccdesktunnel:ccdesktunnel packages/i18n/src packages/i18n/src
+COPY --chown=ccdesktunnel:ccdesktunnel packages/protocol/src packages/protocol/src
+
+FROM build AS web-build
+COPY --chown=ccdesktunnel:ccdesktunnel CHANGELOG.md ./
+COPY --chown=ccdesktunnel:ccdesktunnel apps/desktop apps/desktop
+COPY --chown=ccdesktunnel:ccdesktunnel apps/server apps/server
+COPY --chown=ccdesktunnel:ccdesktunnel scripts scripts
+RUN if [ ! -s apps/server/web/index.html ] && [ -f apps/desktop/src/main.tsx ]; then \
+      ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm ci --include=dev --workspace=@cc-desk-tunnel/desktop --workspace=@cc-desk-tunnel/i18n --workspace=@cc-desk-tunnel/protocol \
+      && node node_modules/vite/bin/vite.js build --config apps/desktop/vite.config.ts --outDir ../server/web --emptyOutDir \
+      && if [ -f scripts/help-markdown.mjs ]; then node scripts/help-markdown.mjs apps/server/help; fi; \
+    fi && test -s apps/server/web/index.html && mkdir -p apps/server/help
+
+FROM base
+COPY --from=build --chown=root:root /home/ccdesktunnel/runtime /opt/runtime
+COPY --from=build --chown=root:root /app /app
+COPY --from=web-build --chown=root:root /app/apps/server/web /app/apps/server/web
+COPY --from=web-build --chown=root:root /app/apps/server/help /app/apps/server/help
+COPY deploy/docker/entrypoint.sh /usr/local/bin/proxy-entrypoint
+COPY deploy/docker/healthcheck.mjs /app/healthcheck.mjs
+COPY deploy/docker/runtime-level /opt/runtime/level
+RUN chmod 755 /usr/local/bin/proxy-entrypoint && mkdir -p /data/workspace \
+    && chown -R ccdesktunnel:ccdesktunnel /data
+ENV PATH=/opt/runtime/node/bin:/opt/runtime/cli/bin:$PATH \
+    HOME=/data/home
+USER ccdesktunnel
+WORKDIR /data/workspace
+EXPOSE 8787
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD ["node", "--disable-sigusr1", "--env-file=/data/config/service.env", "/app/healthcheck.mjs"]
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/proxy-entrypoint"]
+CMD ["server"]

@@ -71,6 +71,17 @@ import {
   readNativeStatus,
 } from './claude.ts';
 import type { ClaudeOptions, ClaudeRun, PlanDecision, Unanswered } from './claude.ts';
+import {
+  antigravityAccountStatus,
+  antigravityDeleteSession,
+  antigravityForkSession,
+  antigravityInstructionsPath,
+  antigravityPrepareTerminal,
+  emptyAntigravitySettings,
+  readAgySessionId,
+  readAntigravityStatus,
+  runAntigravity,
+} from './antigravity.ts';
 import { Countdowns } from './approval-countdown.ts';
 import { autoModeRules } from './auto-mode.ts';
 import { ClientReleases } from './client-release.ts';
@@ -312,9 +323,10 @@ export function createProxyServer(options: ServerOptions) {
     throw new Error(
       'Native mode requires TLS or explicit reverse proxy mode, and the execution channel.',
     );
+  const isAgy = options.claude?.backend === 'antigravity';
   const store = new SessionStore(options.dataDir);
   const usage = new UsageLog(store.database);
-  const usageReceiver = options.claude ? createUsageReceiver(usage) : undefined;
+  const usageReceiver = options.claude && !isAgy ? createUsageReceiver(usage) : undefined;
   const peers = new Set<Peer>();
   quotas.wanted = () => [...peers].some((peer) => peer.quotaWanted);
   // The quota is the account's: every connection hears each change, and the usage periods follow it.
@@ -427,7 +439,14 @@ export function createProxyServer(options: ServerOptions) {
   const handler: RequestListener = (request, response) => {
     if (request.method === 'GET' && request.url === '/health') {
       response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      response.end(JSON.stringify({ status: 'ok', protocolVersion: PROTOCOL_VERSION, adapter }));
+      response.end(
+        JSON.stringify({
+          status: 'ok',
+          protocolVersion: PROTOCOL_VERSION,
+          adapter,
+          ...(isAgy ? { backend: 'antigravity' } : {}),
+        }),
+      );
     } else if (request.method === 'GET' && request.url === '/client/installer') {
       // The same secret as the WebSocket: only a signed-in client can fetch the installer.
       const release = releases.current;
@@ -878,7 +897,8 @@ export function createProxyServer(options: ServerOptions) {
           });
       };
       const said = store.promptValues(run.sessionId);
-      const status = await runClaude(options.claude!, {
+      const runner = isAgy ? runAntigravity : runClaude;
+      const status = await runner(options.claude!, {
         sessionId: run.sessionId,
         nativeRoot: session.nativeRoot ?? session.id,
         projectPath: said.projectPath,
@@ -975,6 +995,16 @@ export function createProxyServer(options: ServerOptions) {
   }
 
   async function publishAccount(target?: Peer, notice?: Words) {
+    if (isAgy) {
+      const state: AccountState = {
+        ...(await antigravityAccountStatus(options.claude!)),
+        login: null,
+        ...(notice ? { notice } : {}),
+      };
+      if (target) send(target, { type: 'account.state', ...state });
+      else broadcast({ type: 'account.state', ...state });
+      return;
+    }
     const { accountStatus, savedTokenMalformed } = await import('./native-account.ts');
     const state: AccountState = {
       ...(await accountStatus(options.claude!.executable)),
@@ -991,6 +1021,13 @@ export function createProxyServer(options: ServerOptions) {
       throw new DomainError('native_unavailable', phrase('service:simulation.noAccount'));
     if (command.type === 'account.status') {
       await publishAccount(peer);
+      return;
+    }
+    if (isAgy) {
+      await publishAccount(
+        peer,
+        'Antigravity sign-in is managed on the server via `agy acp --login` or GEMINI_API_KEY.',
+      );
       return;
     }
     if (command.type === 'account.code') {
@@ -1103,14 +1140,23 @@ export function createProxyServer(options: ServerOptions) {
     const closed = () => controller.abort();
     peer.socket.once('close', closed);
     try {
-      const events = await readNativeStatus(
-        options.claude,
-        store.directory,
-        nativeRoot(command.sessionId),
-        command.sessionId,
-        controller.signal,
-        { asked: command.quota, previous: store.lastMetrics(command.sessionId)?.usage, resume },
-      );
+      const events = isAgy
+        ? await readAntigravityStatus(
+            options.claude,
+            store.directory,
+            nativeRoot(command.sessionId),
+            command.sessionId,
+            controller.signal,
+            { previous: store.lastMetrics(command.sessionId)?.usage },
+          )
+        : await readNativeStatus(
+            options.claude,
+            store.directory,
+            nativeRoot(command.sessionId),
+            command.sessionId,
+            controller.signal,
+            { asked: command.quota, previous: store.lastMetrics(command.sessionId)?.usage, resume },
+          );
       for (const read of events) {
         const payload: EventPayload =
           resume || read.type !== 'native.metrics'
@@ -1174,46 +1220,54 @@ export function createProxyServer(options: ServerOptions) {
     try {
       const { NativeTerminal, terminalArguments, terminalEnvironment } =
         await import('./native-terminal.ts');
-      const cwd = prepareNativeDirectory(options.claude, store.directory, nativeRoot(session.id));
-      const resume = !!(await getSessionInfo(session.id, { dir: cwd }));
-      const messages = await getSessionMessages(session.id, {
-        dir: cwd,
-        includeSystemMessages: true,
-      }).catch(() => []);
-      // A record of the session with nothing in it, which a terminal that ended without a word left when it could
-      // not clear it away (see the end below), makes the CLI refuse the session's ID as one in use.
-      if (!resume && !messages.length)
-        await deleteSession(session.id, { dir: cwd }).catch(() => {});
-      current.continued.known = new Set(messages.map((message) => message.uuid));
-      current.continued.last = messages.at(-1)?.uuid;
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
       const execution =
         device !== serverDevice.id
           ? store.execution(session.device?.id, platformOf(session.device))
           : undefined;
-      terminalSettings(
-        current.continued.settingsPath,
-        current.continued.hooksPath,
-        options.claude.settingsPath,
-        current.continued.statusPath,
-        undefined,
-        compactions.settings,
-        autoModeRules(session.projectPath, execution, cwd),
-        execution ? session.projectPath : undefined,
-      );
-      const mcp = deviceMcpInjection(device, session.projectPath);
-      if (mcp) {
-        const mcpConfigPath = join(directory, `${id}.mcp.json`);
-        if (writeTerminalMcpConfig(mcpConfigPath, mcp.servers))
-          current.continued.mcpConfigPath = mcpConfigPath;
-      }
-      if (closing || peer.socket.readyState !== WebSocket.OPEN)
-        throw new Error('Connection closed');
-      completeOnboarding();
-      const reach = sessionSsh(store.directory, session.id, ssh, session.device?.id);
-      current.process = new NativeTerminal(
-        options.claude.executable,
-        terminalArguments(options.claude, session, {
+      let cwd: string;
+      let termArgs: string[];
+      if (isAgy) {
+        const prepared = antigravityPrepareTerminal(
+          options.claude,
+          store.directory,
+          nativeRoot(session.id),
+          session,
+          { ...(execution ? { execution } : {}) },
+        );
+        cwd = prepared.cwd;
+        termArgs = prepared.args;
+      } else {
+        cwd = prepareNativeDirectory(options.claude, store.directory, nativeRoot(session.id));
+        const resume = !!(await getSessionInfo(session.id, { dir: cwd }));
+        const messages = await getSessionMessages(session.id, {
+          dir: cwd,
+          includeSystemMessages: true,
+        }).catch(() => []);
+        // A record of the session with nothing in it, which a terminal that ended without a word left when it could
+        // not clear it away (see the end below), makes the CLI refuse the session's ID as one in use.
+        if (!resume && !messages.length)
+          await deleteSession(session.id, { dir: cwd }).catch(() => {});
+        current.continued.known = new Set(messages.map((message) => message.uuid));
+        current.continued.last = messages.at(-1)?.uuid;
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+        terminalSettings(
+          current.continued.settingsPath,
+          current.continued.hooksPath,
+          options.claude.settingsPath,
+          current.continued.statusPath,
+          undefined,
+          compactions.settings,
+          autoModeRules(session.projectPath, execution, cwd),
+          execution ? session.projectPath : undefined,
+        );
+        const mcp = deviceMcpInjection(device, session.projectPath);
+        if (mcp) {
+          const mcpConfigPath = join(directory, `${id}.mcp.json`);
+          if (writeTerminalMcpConfig(mcpConfigPath, mcp.servers))
+            current.continued.mcpConfigPath = mcpConfigPath;
+        }
+        completeOnboarding();
+        termArgs = terminalArguments(options.claude, session, {
           resume,
           settingsPath: current.continued.settingsPath,
           ...(current.continued.mcpConfigPath
@@ -1228,13 +1282,20 @@ export function createProxyServer(options: ServerOptions) {
               }
             : {}),
           ...(execution ? { execution } : {}),
-        }),
+        });
+      }
+      if (closing || peer.socket.readyState !== WebSocket.OPEN)
+        throw new Error('Connection closed');
+      const reach = sessionSsh(store.directory, session.id, ssh, session.device?.id);
+      current.process = new NativeTerminal(
+        options.claude.executable,
+        termArgs,
         {
           cwd,
           cols: command.cols,
           rows: command.rows,
           env: terminalEnvironment(options.claude, process.env, reach),
-          status: (activity) => void heardTerminal(current, false, activity),
+          status: isAgy ? undefined : (activity) => void heardTerminal(current, false, activity),
           screen: {
             detached: () => {
               if (current.owner)
@@ -1264,20 +1325,32 @@ export function createProxyServer(options: ServerOptions) {
           unwatchFile(hooksPath);
           unwatchFile(statusPath);
           if (current.continued.record) unwatchFile(current.continued.record);
-          await heardTerminal(current, true);
-          // A terminal that said nothing leaves no native session: its record, with nothing in it, would keep the
-          // session's ID from a chat run or the next terminal, which the CLI refuses it to as one in use.
-          if (current.continued.empty)
-            await deleteSession(current.sessionId, { dir: cwd }).catch(() => {});
-          else
-            record(
-              current.sessionId,
-              current.id,
-              nativeContext(
+          if (isAgy) {
+            const agyId = readAgySessionId(store.directory, current.sessionId);
+            if (agyId) {
+              record(current.sessionId, current.id, {
+                type: 'native.context',
+                nativeSessionId: agyId,
+                persisted: true,
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          } else {
+            await heardTerminal(current, true);
+            // A terminal that said nothing leaves no native session: its record, with nothing in it, would keep the
+            // session's ID from a chat run or the next terminal, which the CLI refuses it to as one in use.
+            if (current.continued.empty)
+              await deleteSession(current.sessionId, { dir: cwd }).catch(() => {});
+            else
+              record(
                 current.sessionId,
-                await getSessionInfo(current.sessionId, { dir: cwd }).catch(() => undefined),
-              ),
-            );
+                current.id,
+                nativeContext(
+                  current.sessionId,
+                  await getSessionInfo(current.sessionId, { dir: cwd }).catch(() => undefined),
+                ),
+              );
+          }
           rmSync(settingsPath, { force: true });
           removeTerminalMcpConfig(mcpConfigPath);
           rmSync(hooksPath, { force: true });
@@ -1558,12 +1631,17 @@ export function createProxyServer(options: ServerOptions) {
     mutations.set(command.sessionId, 'session');
     try {
       if (options.claude && store.hasNativeContext(command.sessionId)) {
-        const nativeOptions = {
-          dir: nativeDirectory(store.directory, nativeRoot(command.sessionId)),
-        };
-        if (command.type === 'session.delete')
-          await deleteSession(command.sessionId, nativeOptions);
-        else await renameSession(command.sessionId, command.title, nativeOptions);
+        if (isAgy) {
+          if (command.type === 'session.delete')
+            antigravityDeleteSession(store.directory, command.sessionId);
+        } else {
+          const nativeOptions = {
+            dir: nativeDirectory(store.directory, nativeRoot(command.sessionId)),
+          };
+          if (command.type === 'session.delete')
+            await deleteSession(command.sessionId, nativeOptions);
+          else await renameSession(command.sessionId, command.title, nativeOptions);
+        }
       }
       if (command.type === 'session.delete') {
         store.delete(command.sessionId);
@@ -1605,25 +1683,38 @@ export function createProxyServer(options: ServerOptions) {
     mutations.set(command.sessionId, 'session');
     try {
       if (options.claude && store.hasNativeContext(command.sessionId)) {
-        const dir = nativeDirectory(store.directory, nativeRoot(command.sessionId));
-        if (!command.beforeMessageId) {
-          id = (await forkSession(command.sessionId, { dir, title })).sessionId;
-          resumable = true;
+        if (isAgy) {
+          if (!command.beforeMessageId) {
+            resumable = await antigravityForkSession(
+              options.claude,
+              store.directory,
+              nativeRoot(command.sessionId),
+              command.sessionId,
+              id,
+            );
+          }
         } else {
-          const through = await forkSession(command.sessionId, {
-            dir,
-            upToMessageId: command.beforeMessageId,
-          });
-          try {
-            const kept = (await getSessionMessages(through.sessionId, { dir })).at(-2);
-            // Nothing before the message: the fork starts a native session of its own.
-            if (kept) {
-              id = (await forkSession(through.sessionId, { dir, upToMessageId: kept.uuid, title }))
-                .sessionId;
-              resumable = true;
+          const dir = nativeDirectory(store.directory, nativeRoot(command.sessionId));
+          if (!command.beforeMessageId) {
+            id = (await forkSession(command.sessionId, { dir, title })).sessionId;
+            resumable = true;
+          } else {
+            const through = await forkSession(command.sessionId, {
+              dir,
+              upToMessageId: command.beforeMessageId,
+            });
+            try {
+              const kept = (await getSessionMessages(through.sessionId, { dir })).at(-2);
+              // Nothing before the message: the fork starts a native session of its own.
+              if (kept) {
+                id = (
+                  await forkSession(through.sessionId, { dir, upToMessageId: kept.uuid, title })
+                ).sessionId;
+                resumable = true;
+              }
+            } finally {
+              await deleteSession(through.sessionId, { dir });
             }
-          } finally {
-            await deleteSession(through.sessionId, { dir });
           }
         }
       }
@@ -1884,8 +1975,9 @@ export function createProxyServer(options: ServerOptions) {
         if (!options.claude)
           throw new DomainError('native_unavailable', phrase('service:simulation.noSettings'));
         try {
-          const values =
-            command.type === 'settings.get'
+          const values = isAgy
+            ? emptyAntigravitySettings()
+            : command.type === 'settings.get'
               ? readNativeSettings()
               : updateNativeSettings(command.values);
           send(peer, { type: 'settings.state', requestId: command.requestId, values });
@@ -1937,10 +2029,11 @@ export function createProxyServer(options: ServerOptions) {
         if (!options.claude)
           throw new DomainError('native_unavailable', phrase('service:simulation.noInstructions'));
         try {
+          const instructionsFile = isAgy ? antigravityInstructionsPath() : undefined;
           const state =
             command.type === 'instructions.get'
-              ? readInstructions()
-              : writeInstructions(command.text, command.version);
+              ? readInstructions(instructionsFile)
+              : writeInstructions(command.text, command.version, instructionsFile);
           send(peer, { type: 'instructions.state', requestId: command.requestId, ...state });
         } catch (error) {
           if (error instanceof DomainError) throw error;

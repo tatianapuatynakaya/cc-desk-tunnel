@@ -1,0 +1,22 @@
+name: ${PROJECT_NAME:-agy-desk-tunnel}
+services:
+  proxy:
+    image: ${PROXY_IMAGE:-agy-desk-tunnel:local}
+    build:
+      context: ..
+      dockerfile: deploy/docker/Dockerfile.antigravity
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "${CONTROL_BIND:-0.0.0.0}:${CONTROL_PORT:-8788}:8787"
+    volumes:
+      - "${DATA_DIR:-/var/lib/agy-desk-tunnel}:/data"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

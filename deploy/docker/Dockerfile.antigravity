@@ -13,7 +13,7 @@ ARG NODE_VERSION=v24.22.2
 RUN install -d -o ccdesktunnel -g ccdesktunnel /app
 USER ccdesktunnel
 # Install pinned Node 24 runtime and official Antigravity CLI (`agy`).
-RUN set -euo pipefail \
+RUN set -eu \
     && RUNTIME=/home/ccdesktunnel/runtime \
     && mkdir -p "$RUNTIME/cli/bin" \
     && case "$(uname -m)" in x86_64) ARCH=x64 ;; aarch64) ARCH=arm64 ;; *) echo "Unsupported arch" >&2; exit 1 ;; esac \

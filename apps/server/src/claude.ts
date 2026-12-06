@@ -65,6 +65,7 @@ export type ClaudeOptions = {
   executable: string;
   model?: string;
   settingsPath?: string;
+  pricingPath?: string;
   maxTurns?: number;
   contextRetentionDays?: number;
   // Added to the CLI's inherited environment; set by the service for its usage collector.

@@ -21,6 +21,7 @@ export function clearServiceVariables(env: NodeJS.ProcessEnv) {
         'CLAUDE_CONTEXT_RETENTION_DAYS',
         'AGY_PATH',
         'AGY_MODEL',
+        'AGY_PRICING_PATH',
       ].includes(name)
     )
       delete env[name];
@@ -65,6 +66,7 @@ export function environmentConfig(env: NodeJS.ProcessEnv, defaultDataDir: string
           executable: antigravity ? (env.AGY_PATH ?? 'agy') : (env.CLAUDE_PATH ?? 'claude'),
           model: antigravity ? env.AGY_MODEL : env.CLAUDE_MODEL,
           settingsPath: antigravity ? undefined : env.CLAUDE_SETTINGS_PATH,
+          pricingPath: antigravity ? env.AGY_PRICING_PATH : undefined,
           contextRetentionDays: retention,
         }
       : undefined,

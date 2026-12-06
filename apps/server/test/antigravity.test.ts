@@ -9,7 +9,9 @@ import {
   antigravityDeleteSession,
   antigravityForkSession,
   antigravityPrepareTerminal,
+  estimateAntigravityCostUsd,
   extractToolOutput,
+  loadAntigravityPricing,
   mapAcpConfigToCapabilities,
   mapAcpModeToProtocol,
   mapProtocolModeToAcp,
@@ -298,6 +300,52 @@ test('mode mapping and tool output extraction helpers work', () => {
     { name: 'Claude and GPT (5h)', utilization: 0, resetsAt: null },
     { name: 'seven_day:Claude and GPT', utilization: 0, resetsAt: null },
   ]);
+
+  // Pricing estimation: longest prefix, cache read, and longContext tier
+  const neonCost = estimateAntigravityCostUsd('gemini-4-neon-high', {
+    inputTokens: 1_000_000,
+    outputTokens: 100_000,
+    cacheReadTokens: 1_000_000,
+    cacheCreationTokens: 0,
+  });
+  assert.equal(neonCost, 4.65);
+
+  const customDir = mkdtempSync(join(tmpdir(), 'agy-price-'));
+  try {
+    const customFile = join(customDir, 'pricing.json');
+    writeFileSync(
+      customFile,
+      JSON.stringify({
+        models: {
+          'gemini-4-neon': {
+            input: 1.0,
+            output: 2.0,
+            cacheRead: 0.1,
+            longContext: { threshold: 200_000, input: 2.0, output: 4.0, cacheRead: 0.2 },
+          },
+        },
+      }),
+    );
+    const loaded = loadAntigravityPricing(customFile);
+    assert.equal(
+      estimateAntigravityCostUsd(
+        'gemini-4-neon-xhigh',
+        { inputTokens: 100_000, outputTokens: 50_000, cacheReadTokens: 0, cacheCreationTokens: 0 },
+        loaded,
+      ),
+      0.2,
+    );
+    assert.equal(
+      estimateAntigravityCostUsd(
+        'gemini-4-neon-xhigh',
+        { inputTokens: 250_000, outputTokens: 50_000, cacheReadTokens: 0, cacheCreationTokens: 0 },
+        loaded,
+      ),
+      0.7,
+    );
+  } finally {
+    rmSync(customDir, { recursive: true, force: true });
+  }
 });
 
 test('runAntigravity drives ACP turn, permission approval, fork, status, and terminal prep', async () => {
@@ -351,6 +399,7 @@ test('runAntigravity drives ACP turn, permission approval, fork, status, and ter
     assert.equal(recordedStats.inputTokens, 800);
     assert.equal(recordedStats.outputTokens, 20);
     assert.equal(recordedStats.cacheReadTokens, 100);
+    assert.ok(recordedStats.costUsd > 0);
     db.close();
     assert.equal(readAgySessionId(dataDir, proxySessionId), '11111111-1111-4111-8111-111111111111');
     assert.ok(events.some((e) => e.type === 'native.session' && e.model === 'gemini-4-carbon'));

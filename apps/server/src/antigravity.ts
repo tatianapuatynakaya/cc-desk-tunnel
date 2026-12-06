@@ -1,9 +1,9 @@
 import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { spawn as spawnPty } from 'node-pty';
 import type { McpHttpServerConfig } from '@anthropic-ai/claude-agent-sdk';
@@ -91,6 +91,150 @@ type AcpPromptResult = {
 };
 
 const AGY_SESSIONS_DIR = 'agy-sessions';
+
+export type ModelPrice = {
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+  longContext?: {
+    threshold: number;
+    input: number;
+    output: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+  };
+};
+
+// Default public API reference rates (USD per 1M tokens).
+// Users can override or extend these anytime in `/data/config/pricing.json` (hot-reloaded without restarting).
+export const DEFAULT_ANTIGRAVITY_PRICING: Record<string, ModelPrice> = {
+  'gemini-4-carbon': { input: 4.0, output: 20.0, cacheRead: 0.2, cacheWrite: 0 },
+  'gemini-4-argon': { input: 4.0, output: 20.0, cacheRead: 0.2, cacheWrite: 0 },
+  'gemini-4-neon': { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0 },
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
+  'gemini-pro-orchestrator-neon': { input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0 },
+  'gemini-pro-orchestrator-argon': { input: 4.0, output: 20.0, cacheRead: 0.2, cacheWrite: 0 },
+  'gemini-pro-orchestrator': { input: 4.0, output: 20.0, cacheRead: 0.2, cacheWrite: 0 },
+  'gemini-3.8-flash': { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+  'gemini-3.7-flash': { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+  'gemini-3.6-flash': { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+  'gemini-3.5-flash-lite': { input: 0.3, output: 2.5, cacheRead: 0.03, cacheWrite: 0 },
+  'claude-opus-5-5': { input: 4.0, output: 20.0, cacheRead: 0.2, cacheWrite: 5.0 },
+  'claude-sonnet-5-5': { input: 2.0, output: 10.0, cacheRead: 0.1, cacheWrite: 2.5 },
+};
+
+let cachedPricingFile: {
+  path: string;
+  mtimeMs: number;
+  models: Record<string, ModelPrice>;
+} | null = null;
+
+export function defaultPricingPath(dataDir: string) {
+  return join(dirname(dataDir), 'config', 'pricing.json');
+}
+
+export function loadAntigravityPricing(
+  pricingPath: string,
+  { seedIfMissing = true }: { seedIfMissing?: boolean } = {},
+): Record<string, ModelPrice> {
+  if (!existsSync(pricingPath)) {
+    if (seedIfMissing) {
+      try {
+        mkdirSync(dirname(pricingPath), { recursive: true, mode: 0o700 });
+        writeFileSync(
+          pricingPath,
+          `${JSON.stringify(
+            {
+              _comment:
+                'USD per 1M tokens. Longest prefix matches model IDs (e.g. gemini-4-neon matches gemini-4-neon-high). Edits take effect immediately without restart.',
+              models: DEFAULT_ANTIGRAVITY_PRICING,
+            },
+            null,
+            2,
+          )}\n`,
+          { mode: 0o600 },
+        );
+      } catch {
+        // Ignore if directory is read-only; fall back to built-in defaults.
+      }
+    }
+    return DEFAULT_ANTIGRAVITY_PRICING;
+  }
+
+  try {
+    const mtimeMs = statSync(pricingPath).mtimeMs;
+    if (
+      cachedPricingFile &&
+      cachedPricingFile.path === pricingPath &&
+      cachedPricingFile.mtimeMs === mtimeMs
+    ) {
+      return cachedPricingFile.models;
+    }
+    const raw = JSON.parse(readFileSync(pricingPath, 'utf8')) as
+      { models?: Record<string, ModelPrice> } | Record<string, ModelPrice>;
+    const custom =
+      raw &&
+      typeof raw === 'object' &&
+      'models' in raw &&
+      raw.models &&
+      typeof raw.models === 'object'
+        ? raw.models
+        : (raw as Record<string, ModelPrice>);
+    const merged: Record<string, ModelPrice> = { ...DEFAULT_ANTIGRAVITY_PRICING };
+    for (const [key, value] of Object.entries(custom)) {
+      if (
+        !key.startsWith('_') &&
+        value &&
+        typeof value === 'object' &&
+        typeof value.input === 'number' &&
+        typeof value.output === 'number'
+      ) {
+        merged[key.toLowerCase()] = value;
+      }
+    }
+    cachedPricingFile = { path: pricingPath, mtimeMs, models: merged };
+    return merged;
+  } catch {
+    return DEFAULT_ANTIGRAVITY_PRICING;
+  }
+}
+
+export function estimateAntigravityCostUsd(
+  model: string,
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+  },
+  pricing: Record<string, ModelPrice> = DEFAULT_ANTIGRAVITY_PRICING,
+): number {
+  const normalized = model.trim().toLowerCase();
+  if (!normalized) return 0;
+  let matchedKey = '';
+  for (const key of Object.keys(pricing)) {
+    const k = key.toLowerCase();
+    if (
+      (normalized === k || normalized.startsWith(`${k}-`) || normalized.startsWith(k)) &&
+      k.length > matchedKey.length
+    ) {
+      matchedKey = key;
+    }
+  }
+  const price = matchedKey ? pricing[matchedKey] : undefined;
+  if (!price) return 0;
+  const totalInput = usage.inputTokens + usage.cacheReadTokens;
+  const tier =
+    price.longContext && totalInput > price.longContext.threshold ? price.longContext : price;
+  const cost =
+    (usage.inputTokens * tier.input +
+      usage.outputTokens * tier.output +
+      usage.cacheReadTokens * (tier.cacheRead ?? 0) +
+      usage.cacheCreationTokens * (tier.cacheWrite ?? 0)) /
+    1_000_000;
+  return Number.isFinite(cost) && cost > 0 ? Math.round(cost * 1e6) / 1e6 : 0;
+}
 
 function agySessionFile(dataDir: string, proxySessionId: string) {
   return join(dataDir, AGY_SESSIONS_DIR, `${proxySessionId}.txt`);
@@ -486,6 +630,7 @@ export async function runAntigravity(
   const contextState: { latest: { used: number; size: number } | null } = { latest: null };
   let turnFirstChunkAt: number | null = null;
   let totalUsage = {
+    costUsd: 0,
     inputTokens: 0,
     outputTokens: 0,
     cacheReadTokens: 0,
@@ -798,8 +943,21 @@ export async function runAntigravity(
       const inTokens = turnUsage?.inputTokens ?? 0;
       const cacheRead = turnUsage?.cachedReadTokens ?? 0;
       const cacheWrite = turnUsage?.cachedWriteTokens ?? 0;
+      const pricingFile = options.pricingPath ?? defaultPricingPath(run.dataDir);
+      const pricingTable = loadAntigravityPricing(pricingFile);
+      const turnCostUsd = estimateAntigravityCostUsd(
+        currentModel || 'antigravity',
+        {
+          inputTokens: inTokens,
+          outputTokens: outTokens,
+          cacheReadTokens: cacheRead,
+          cacheCreationTokens: cacheWrite,
+        },
+        pricingTable,
+      );
       if (turnUsage) {
         totalUsage = {
+          costUsd: Math.round((totalUsage.costUsd + turnCostUsd) * 1e6) / 1e6,
           inputTokens: totalUsage.inputTokens + inTokens,
           outputTokens: totalUsage.outputTokens + outTokens,
           cacheReadTokens: totalUsage.cacheReadTokens + cacheRead,
@@ -816,7 +974,7 @@ export async function runAntigravity(
         outputTokens: outTokens,
         cacheReadTokens: cacheRead,
         cacheCreationTokens: cacheWrite,
-        costUsd: 0,
+        costUsd: turnCostUsd,
         durationMs: Math.max(1, turnEndedAt - turnStartedAt),
         ttftMs: turnFirstChunkAt ? Math.max(0, turnFirstChunkAt - turnStartedAt) : null,
         source: 'sdk',
@@ -858,7 +1016,7 @@ export async function runAntigravity(
         type: 'native.metrics',
         context: contextPayload,
         usage: {
-          costUsd: null,
+          costUsd: totalUsage.costUsd,
           inputTokens: totalUsage.inputTokens,
           outputTokens: totalUsage.outputTokens,
           cacheReadTokens: totalUsage.cacheReadTokens,

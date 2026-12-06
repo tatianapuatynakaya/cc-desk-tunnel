@@ -589,6 +589,104 @@ function buildSpawnEnv(options: ClaudeOptions, run?: Pick<ClaudeRun, 'ssh'>) {
   };
 }
 
+export class TurnTimingTracker {
+  private startedAt: number;
+  private activeTools = new Set<string>();
+  private toolPausedSince: number | null = null;
+  private toolPausedMs = 0;
+  private msgChunkCount = 0;
+  private msgBurstStart: number | null = null;
+  private msgBurstEnd: number | null = null;
+  private msgStreamedMs = 0;
+
+  constructor(startedAt: number) {
+    this.startedAt = startedAt;
+  }
+
+  private flushMsgBurst() {
+    if (
+      this.msgBurstStart !== null &&
+      this.msgBurstEnd !== null &&
+      this.msgBurstEnd > this.msgBurstStart
+    ) {
+      this.msgStreamedMs += this.msgBurstEnd - this.msgBurstStart;
+    }
+    this.msgBurstStart = null;
+    this.msgBurstEnd = null;
+  }
+
+  private resumeFromTools(now: number) {
+    if (this.toolPausedSince !== null) {
+      this.toolPausedMs += Math.max(0, now - this.toolPausedSince);
+      this.toolPausedSince = null;
+      this.activeTools.clear();
+    }
+  }
+
+  onMessageChunk(now: number) {
+    this.resumeFromTools(now);
+    this.msgChunkCount++;
+    if (this.msgBurstStart === null) this.msgBurstStart = now;
+    this.msgBurstEnd = now;
+  }
+
+  onThoughtChunk(now: number) {
+    this.resumeFromTools(now);
+  }
+
+  onToolStart(toolId: string, now: number) {
+    this.flushMsgBurst();
+    if (this.activeTools.size === 0 && this.toolPausedSince === null) {
+      this.toolPausedSince = now;
+    }
+    this.activeTools.add(toolId);
+  }
+
+  onToolEnd(toolId: string, now: number) {
+    this.activeTools.delete(toolId);
+    if (this.activeTools.size === 0 && this.toolPausedSince !== null) {
+      this.toolPausedMs += Math.max(0, now - this.toolPausedSince);
+      this.toolPausedSince = null;
+    }
+  }
+
+  finish(
+    endedAt: number,
+    outputTokens: number,
+    thoughtTokens = 0,
+  ): { durationMs: number; ttftMs: number | null } {
+    this.flushMsgBurst();
+    if (this.toolPausedSince !== null) {
+      this.toolPausedMs += Math.max(0, endedAt - this.toolPausedSince);
+      this.toolPausedSince = null;
+    }
+    const totalMs = Math.max(1, endedAt - this.startedAt);
+    const pureModelMs = Math.max(1, totalMs - this.toolPausedMs);
+    const visibleTokens = Math.max(0, outputTokens - Math.max(0, thoughtTokens));
+
+    // Only compute streaming rate when visible text genuinely streamed across multiple chunks
+    // (avoids huge tok/s spikes from single-chunk replies or summary-flushed thought chunks).
+    if (
+      this.msgChunkCount < 2 ||
+      this.msgStreamedMs < 200 ||
+      visibleTokens < 20 ||
+      outputTokens <= 0
+    ) {
+      return { durationMs: pureModelMs, ttftMs: null };
+    }
+
+    // UsageLog computes `outputTokens / ((durationMs - ttftMs) / 1000)`.
+    // Scale visible streaming time proportionally to total outputTokens (which include thoughtTokens)
+    // so the reported tok/s reflects the real visible generation rate without inflating by flushed thoughts.
+    const scaledStreamMs = Math.round(this.msgStreamedMs * (outputTokens / visibleTokens));
+    if (scaledStreamMs >= pureModelMs) {
+      return { durationMs: pureModelMs, ttftMs: null };
+    }
+    const ttftMs = Math.max(1, pureModelMs - scaledStreamMs);
+    return { durationMs: pureModelMs, ttftMs };
+  }
+}
+
 export async function runAntigravity(
   options: ClaudeOptions,
   run: ClaudeRun,
@@ -628,7 +726,7 @@ export async function runAntigravity(
   let latestCommands: AcpAvailableCommand[] = cachedCapabilities?.commands ?? [];
   let tierName = cachedCapabilities?.tierName;
   const contextState: { latest: { used: number; size: number } | null } = { latest: null };
-  let turnFirstChunkAt: number | null = null;
+  let turnTiming: TurnTimingTracker | null = null;
   let totalUsage = {
     costUsd: 0,
     inputTokens: 0,
@@ -679,7 +777,7 @@ export async function runAntigravity(
     if (kind === 'agent_message_chunk') {
       const content = update.content as JsonRecord | undefined;
       if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
-        turnFirstChunkAt ??= Date.now();
+        turnTiming?.onMessageChunk(Date.now());
         run.emit({ type: 'text.delta', messageId, text: content.text });
       }
       return;
@@ -687,7 +785,7 @@ export async function runAntigravity(
     if (kind === 'agent_thought_chunk') {
       const content = update.content as JsonRecord | undefined;
       if (content?.type === 'text' && typeof content.text === 'string' && content.text) {
-        turnFirstChunkAt ??= Date.now();
+        turnTiming?.onThoughtChunk(Date.now());
         run.emit({ type: 'thinking.delta', messageId, text: content.text });
       }
       return;
@@ -695,6 +793,7 @@ export async function runAntigravity(
     if (kind === 'tool_call') {
       const toolId = String(update.toolCallId ?? randomUUID());
       const name = String(update.name ?? update.title ?? 'tool');
+      turnTiming?.onToolStart(toolId, Date.now());
       ensureTool(toolId, name, update.rawInput ?? update.args ?? {});
       return;
     }
@@ -706,6 +805,7 @@ export async function runAntigravity(
       const status = String(update.status ?? '');
       if (['completed', 'failed', 'cancelled', 'denied'].includes(status) && !tool.finished) {
         tool.finished = true;
+        turnTiming?.onToolEnd(toolId, Date.now());
         const { output, exitCode } = extractToolOutput(update);
         const mappedStatus: 'completed' | 'failed' | 'denied' | 'cancelled' = tool.denied
           ? 'denied'
@@ -764,6 +864,7 @@ export async function runAntigravity(
   client.onPermission = async ({ toolCall, options: permOptions = [] }) => {
     const toolId = String(toolCall?.toolCallId ?? randomUUID());
     const name = String(toolCall?.name ?? toolCall?.title ?? 'tool');
+    turnTiming?.onToolStart(toolId, Date.now());
     const tool = ensureTool(toolId, name, toolCall?.rawInput ?? toolCall?.args ?? {});
     const decision = await run.approve(toolId, 'approval');
     if (run.signal.aborted) {
@@ -919,7 +1020,7 @@ export async function runAntigravity(
     for await (const userMessage of run.input.stream()) {
       if (run.signal.aborted) break;
       const turnStartedAt = Date.now();
-      turnFirstChunkAt = null;
+      turnTiming = new TurnTimingTracker(turnStartedAt);
       messageId = randomUUID();
       const promptContent =
         typeof userMessage.message.content === 'string'
@@ -966,6 +1067,9 @@ export async function runAntigravity(
       }
 
       const promptId = userMessage.uuid ?? randomUUID();
+      const thoughtTokens = turnUsage?.thoughtTokens ?? 0;
+      const timing = turnTiming.finish(turnEndedAt, outTokens, thoughtTokens);
+      turnTiming = null;
       run.recordUsage?.({
         at: turnEndedAt,
         sessionId: run.sessionId,
@@ -975,8 +1079,8 @@ export async function runAntigravity(
         cacheReadTokens: cacheRead,
         cacheCreationTokens: cacheWrite,
         costUsd: turnCostUsd,
-        durationMs: Math.max(1, turnEndedAt - turnStartedAt),
-        ttftMs: turnFirstChunkAt ? Math.max(0, turnFirstChunkAt - turnStartedAt) : null,
+        durationMs: timing.durationMs,
+        ttftMs: timing.ttftMs,
         source: 'sdk',
         requestId: randomUUID(),
         promptId,

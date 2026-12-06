@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EventPayload } from '@cc-desk-tunnel/protocol';
 import {
+  TurnTimingTracker,
   antigravityAccountStatus,
   antigravityDeleteSession,
   antigravityForkSession,
@@ -346,6 +347,25 @@ test('mode mapping and tool output extraction helpers work', () => {
   } finally {
     rmSync(customDir, { recursive: true, force: true });
   }
+
+  // TurnTimingTracker: deducts tool pause and computes accurate visible tok/s despite flushed thought chunks
+  const tracker = new TurnTimingTracker(1000);
+  tracker.onThoughtChunk(5478); // thought summary flushed at +4478ms
+  tracker.onToolStart('t1', 5500);
+  tracker.onToolEnd('t1', 15500); // 10s tool/approval wait
+  tracker.onMessageChunk(16000);
+  tracker.onMessageChunk(17370); // 1370ms visible streaming for 147 visible tokens (352 total, 205 thought)
+  const timing = tracker.finish(17420, 352, 205);
+  assert.equal(timing.durationMs, 6420); // 16420ms total - 10000ms tool pause
+  assert.ok(timing.ttftMs !== null && timing.ttftMs > 0);
+  const tokPerSec = 352 / ((timing.durationMs - timing.ttftMs!) / 1000);
+  assert.ok(tokPerSec > 100 && tokPerSec < 115, `expected ~107 tok/s, got ${tokPerSec}`);
+
+  // Single-chunk short reply omits tok/s (ttftMs === null) instead of producing huge spikes
+  const shortTracker = new TurnTimingTracker(1000);
+  shortTracker.onMessageChunk(1500);
+  const shortTiming = shortTracker.finish(1505, 10, 0);
+  assert.equal(shortTiming.ttftMs, null);
 });
 
 test('runAntigravity drives ACP turn, permission approval, fork, status, and terminal prep', async () => {

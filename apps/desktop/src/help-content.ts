@@ -1,4 +1,5 @@
 import {
+  Activity,
   BellRing,
   Blocks,
   Bot,
@@ -56,6 +57,7 @@ export type Doing =
   | 'newSession'
   | 'schedules'
   | 'files'
+  | 'bg'
   | 'chat'
   | 'syncInstructions'
   | 'exportSession';
@@ -99,7 +101,9 @@ export type Figure =
   | 'notify'
   | 'forward'
   | 'forward-request'
-  | 'mcp';
+  | 'mcp'
+  | 'bg-services'
+  | 'bg-panel';
 export type Article = {
   id: string;
   group: GroupId;
@@ -381,6 +385,8 @@ const shapes: ArticleShape[] = [
       {
         kind: 'list',
         key: 'list1',
+        since: '0.3.27',
+        news: true,
       },
       {
         kind: 'list',
@@ -488,7 +494,28 @@ const shapes: ArticleShape[] = [
         key: 'list1',
       },
     ],
-    related: ['devices', 'always-online', 'approval'],
+    related: ['devices', 'bg-services', 'always-online', 'approval'],
+  },
+  {
+    id: 'bg-services',
+    group: 'devices',
+    icon: Activity,
+    since: '0.3.27',
+    blocks: [
+      { kind: 'p', key: 'p1' },
+      { kind: 'figure', name: 'bg-services' },
+      { kind: 'prompts', key: 'prompts1' },
+      { kind: 'heading', id: 'panel' },
+      { kind: 'figure', name: 'bg-panel' },
+      { kind: 'list', key: 'listPanel' },
+      { kind: 'actions', key: 'actionsPanel', targets: [{ doing: 'bg' }] },
+      { kind: 'heading', id: 'commands' },
+      { kind: 'table', key: 'table1' },
+      { kind: 'heading', id: 'control' },
+      { kind: 'list', key: 'list1' },
+      { kind: 'actions', key: 'actions1', targets: [{ settings: 'general' }] },
+    ],
+    related: ['execution', 'remote-ops', 'always-online', 'forwards'],
   },
   {
     id: 'forwards',
@@ -633,6 +660,8 @@ const shapes: ArticleShape[] = [
         kind: 'callout',
         key: 'note1',
         tone: 'note',
+        since: '0.3.27',
+        news: true,
       },
       {
         kind: 'heading',
@@ -1160,6 +1189,16 @@ const shapes: ArticleShape[] = [
       },
       {
         kind: 'heading',
+        id: 'long-lived',
+        since: '0.3.27',
+      },
+      {
+        kind: 'list',
+        key: 'list5',
+        since: '0.3.27',
+      },
+      {
+        kind: 'heading',
         id: 'tools',
       },
       {
@@ -1184,7 +1223,7 @@ const shapes: ArticleShape[] = [
         ],
       },
     ],
-    related: ['remote-ops', 'devices', 'troubleshoot'],
+    related: ['bg-services', 'remote-ops', 'devices', 'troubleshoot'],
   },
   // Sources: settings-reference#filecheckpointingenabled, settings-reference (permissions)
   {
@@ -1283,6 +1322,8 @@ const shapes: ArticleShape[] = [
       { kind: 'list', key: 'list2', since: '0.3.23' },
       { kind: 'heading', id: 'quiet-devices', since: '0.3.25', news: true },
       { kind: 'list', key: 'list3', since: '0.3.25' },
+      { kind: 'heading', id: 'terminal', since: '0.3.27', news: true },
+      { kind: 'p', key: 'p2', since: '0.3.27' },
       {
         kind: 'actions',
         key: 'actions1',

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { EventPayload } from '@cc-desk-tunnel/protocol';
 import {
   TurnTimingTracker,
+  antigravityAccountLogout,
   antigravityAccountStatus,
   antigravityDeleteSession,
   antigravityForkSession,
@@ -90,6 +91,10 @@ rl.on('line', (line) => {
         agentCapabilities: { loadSession: true },
       },
     });
+    return;
+  }
+  if (msg.method === 'logout') {
+    send({ id: msg.id, result: {} });
     return;
   }
   if (msg.method === 'session/list') {
@@ -454,6 +459,11 @@ test('runAntigravity drives ACP turn, permission approval, fork, status, and ter
     assert.ok(statusEvents.some((e) => e.type === 'native.capabilities'));
     const acct = await antigravityAccountStatus({ backend: 'antigravity', executable: fakeExe });
     assert.equal(acct.loggedIn, true);
+    await antigravityAccountLogout({
+      backend: 'antigravity',
+      executable: fakeExe,
+      environment: { HOME: tmp },
+    });
 
     // Terminal preparation writes AGENTS.md and passes --conversation
     const term = antigravityPrepareTerminal(

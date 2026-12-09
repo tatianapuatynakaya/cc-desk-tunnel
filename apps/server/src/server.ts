@@ -80,6 +80,7 @@ import {
 import type { ClaudeOptions, ClaudeRun, PlanDecision, Unanswered } from './claude.ts';
 import {
   AntigravityLogin,
+  antigravityAccountLogout,
   antigravityAccountStatus,
   antigravityDeleteSession,
   antigravityForkSession,
@@ -1117,6 +1118,22 @@ export function createProxyServer(options: ServerOptions) {
       return;
     }
     if (isAgy) {
+      if (command.type === 'account.logout') {
+        if (terminals.size || runs.size || mutations.size)
+          throw new DomainError('native_busy', phrase('service:account.busy'));
+        login?.process.cancel();
+        try {
+          await antigravityAccountLogout(options.claude);
+        } catch (error) {
+          throw new DomainError(
+            'logout_failed',
+            phrase('service:account.logoutFailed', { detail: wordsOf(error) }),
+          );
+        }
+        quotas.clear();
+        await publishAccount();
+        return;
+      }
       if (command.type !== 'account.login' || command.method === 'setup-token') {
         await publishAccount(
           peer,

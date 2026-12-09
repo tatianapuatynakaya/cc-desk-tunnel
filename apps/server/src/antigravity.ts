@@ -1468,6 +1468,30 @@ export async function antigravityAccountStatus(
   }
 }
 
+export async function antigravityAccountLogout(options: ClaudeOptions): Promise<void> {
+  const client = new AgyAcpClient(options.executable, ['acp'], {
+    cwd: process.cwd(),
+    env: buildSpawnEnv(options),
+  });
+  const timer = setTimeout(() => client.close(), 10_000);
+  try {
+    await client.call('initialize', {
+      protocolVersion: 1,
+      clientInfo: { name: 'cc-desk-tunnel', version: '0.3.28' },
+      clientCapabilities: {},
+    });
+    await client.call('logout', {});
+  } finally {
+    clearTimeout(timer);
+    client.close();
+  }
+  const home = options.environment?.HOME || homedir();
+  rmSync(join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), { force: true });
+  rmSync(join(home, '.config', 'antigravity', 'credential-user-scope'), { force: true });
+  cachedCapabilities = null;
+  lastQuotaReadAt = 0;
+}
+
 export async function antigravityForkSession(
   options: ClaudeOptions,
   dataDir: string,

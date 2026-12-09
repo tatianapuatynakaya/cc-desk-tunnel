@@ -18,6 +18,7 @@ import { createProxyServer, upgradeHeld } from '../src/server.ts';
 import { SessionStore } from '../src/store.ts';
 import { serviceVersion } from '../src/updates.ts';
 import { zhOf } from './fixtures/zh.ts';
+import { take, until } from './fixtures/wait.ts';
 
 const token = 'offline-test-' + randomUUID();
 // One computer unless a test is about several.
@@ -60,18 +61,13 @@ class Client {
     this.send({ ...command, requestId });
     return this.wait((message) => message.type === 'response' && message.requestId === requestId);
   }
-  async wait(predicate: (message: ServerMessage) => boolean): Promise<ServerMessage> {
-    const deadline = Date.now() + 3000;
-    while (Date.now() < deadline) {
-      const index = this.messages.findIndex(predicate);
-      if (index >= 0) return this.messages.splice(index, 1)[0];
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
-    throw new Error('Timed out waiting for server message');
+  wait(predicate: (message: ServerMessage) => boolean): Promise<ServerMessage> {
+    return take(this.messages, predicate, 'a server message');
   }
   // Forgets what it was told of the connected computers so far, for a test of what it is told next.
   forgetDevices() {
-    this.messages = this.messages.filter((message) => message.type !== 'devices');
+    const kept = this.messages.filter((message) => message.type !== 'devices');
+    this.messages.splice(0, this.messages.length, ...kept);
   }
   event(type: SessionEvent['payload']['type']) {
     return this.wait(
@@ -132,8 +128,12 @@ test('a plugin added while the service runs hears of a wait, its end and the end
     join(root, 'hooks', 'hooks.json'),
     JSON.stringify({ hooks: { ApprovalRequested: log, WaitResolved: log, RunEnded: log } }),
   );
-  // The directory is read once its changes have settled.
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  // The directory is read once its changes have settled, and every connection is told what is in it.
+  await client.wait(
+    (message) =>
+      message.type === 'plugins' &&
+      message.plugins.some((plugin) => plugin.id === 't.log' && plugin.events.length > 0),
+  );
   const heard = async (name: string) => {
     for (const deadline = Date.now() + 10_000; Date.now() < deadline;) {
       try {
@@ -190,7 +190,11 @@ test('plugins hear nothing more of a session muted during its run, nor of one sh
     join(root, 'hooks', 'hooks.json'),
     JSON.stringify({ hooks: { ApprovalRequested: log, WaitResolved: log, RunEnded: log } }),
   );
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await client.wait(
+    (message) =>
+      message.type === 'plugins' &&
+      message.plugins.some((plugin) => plugin.id === 'heard' && plugin.events.length > 0),
+  );
   const heard = () => {
     try {
       return readFileSync(join(f.directory, 'plugin-data', 'heard', 'heard'), 'utf8')
@@ -329,20 +333,22 @@ test('handshakes the WebSocket library refuses give back their places among thos
   await f.connect();
 });
 
-test('malformed frames and invalid commands never create sessions', async (t) => {
+test('malformed frames and invalid commands never create sessions; an invalid request is answered as failed', async (t) => {
   const f = await fixture(t);
   const client = await f.connect();
-  client.send({
-    type: 'session.create',
-    requestId: randomUUID(),
-    title: '',
-    projectPath: 'D:\\测试',
-  });
+  const requestId = randomUUID();
+  client.send({ type: 'session.create', requestId, title: '', projectPath: 'D:\\测试' });
+  const refused = await client.wait(
+    (message) => message.type === 'response' && message.requestId === requestId,
+  );
+  assert.ok(refused.type === 'response' && !refused.ok && refused.code === 'invalid_command');
+  assert.equal(f.server.store.list().length, 0);
+  // Without a request ID, the connection is told.
+  client.send({ type: 'session.create', title: '', projectPath: 'D:\\测试' });
   assert.equal(
     (await client.wait((message) => message.type === 'connection.error')).type,
     'connection.error',
   );
-  assert.equal(f.server.store.list().length, 0);
   client.socket.send('not JSON');
   const error = await client.wait((message) => message.type === 'connection.error');
   assert.ok(error.type === 'connection.error' && error.code === 'invalid_json');
@@ -758,10 +764,7 @@ test('a connection that never said which computer it is can look but not work', 
   socket.send(
     JSON.stringify({ type: 'message.send', requestId, sessionId, text: '你好', scenario: 'chat' }),
   );
-  for (let attempt = 0; !messages.some((message) => message.type === 'response'); attempt++) {
-    assert.ok(attempt < 300);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
+  await until(() => messages.some((message) => message.type === 'response'), 'the response');
   assert.equal(messages[0]!.type, 'ready');
   const response = messages.find((message) => message.type === 'response');
   assert.ok(response?.type === 'response' && !response.ok && response.code === 'device_unknown');
@@ -1414,11 +1417,12 @@ test('the idle compaction setting is read, changed for every window and kept wit
   assert.ok(told.type === 'compaction.state');
   assert.deepEqual(told.values, { enabled: true, afterMinutes: 50, minTokens: 150_000 });
   // Past the hour the cache has lapsed: refused, and nothing changes.
-  other.send({ type: 'compaction.update', requestId: randomUUID(), values: { afterMinutes: 60 } });
-  assert.equal(
-    (await other.wait((message) => message.type === 'connection.error')).type,
-    'connection.error',
+  const refused = randomUUID();
+  other.send({ type: 'compaction.update', requestId: refused, values: { afterMinutes: 60 } });
+  const answer = await other.wait(
+    (message) => message.type === 'response' && message.requestId === refused,
   );
+  assert.ok(answer.type === 'response' && !answer.ok && answer.code === 'invalid_command');
   // Kept with the sessions, for the service as it starts again.
   assert.equal(readIdleCompaction(f.directory).minTokens, 150_000);
 });

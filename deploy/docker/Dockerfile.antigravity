@@ -12,7 +12,7 @@ FROM base AS build
 ARG NODE_VERSION=v24.22.2
 RUN install -d -o ccdesktunnel -g ccdesktunnel /app
 USER ccdesktunnel
-# Install pinned Node 24 runtime and official Antigravity CLI (`agy`).
+# Install pinned Node 24 runtime.
 RUN set -eu \
     && RUNTIME=/home/ccdesktunnel/runtime \
     && mkdir -p "$RUNTIME/cli/bin" \
@@ -24,7 +24,14 @@ RUN set -eu \
     && curl --connect-timeout 20 --max-time 60 -fsSL "https://nodejs.org/dist/$NODE_VERSION/SHASUMS256.txt" -o "$TEMP/checksums" \
     && (cd "$TEMP" && grep "  $ARCHIVE$" checksums | sha256sum -c -) \
     && tar -xJf "$TEMP/$ARCHIVE" -C "$TEMP" \
-    && mv -- "$TEMP/node-$NODE_VERSION-linux-$ARCH" "$RUNTIME/node" \
+    && mv -- "$TEMP/node-$NODE_VERSION-linux-$ARCH" "$RUNTIME/node"
+# Install official Antigravity CLI (`agy`). Passing AGY_VERSION invalidates only this layer when a new CLI ships.
+ARG AGY_VERSION=latest
+RUN set -eu \
+    && echo "Installing Antigravity CLI (target: ${AGY_VERSION})" \
+    && RUNTIME=/home/ccdesktunnel/runtime \
+    && TEMP="$(mktemp -d)" \
+    && trap 'rm -rf -- "$TEMP"' EXIT \
     && curl -fsSL https://antigravity.google/cli/install.sh -o "$TEMP/install-agy.sh" \
     && bash "$TEMP/install-agy.sh" -d "$RUNTIME/cli/bin" \
     && "$RUNTIME/cli/bin/agy" --version

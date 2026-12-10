@@ -27,7 +27,7 @@ jobs:
       UPSTREAM_REPO: sun168567/cc-desk-tunnel
       TARGET_BRANCH: antigravity
     steps:
-      - name: Check upstream latest release
+      - name: Check upstream release and Antigravity CLI version
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -37,19 +37,41 @@ jobs:
           VERSION="${UPSTREAM_TAG#v}"
           echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          LATEST_AGY="$(curl -fsSL https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json 2>/dev/null | jq -r '.version // empty' || true)"
+          echo "agy_version=${LATEST_AGY:-latest}" >> "$GITHUB_OUTPUT"
+
+          ALREADY_RELEASED="false"
+          RELEASED_AGY=""
           if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${UPSTREAM_TAG}" >/dev/null 2>&1; then
-            echo "already_released=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "already_released=false" >> "$GITHUB_OUTPUT"
+            ALREADY_RELEASED="true"
+            RELEASED_AGY="$(gh release download "${UPSTREAM_TAG}" --repo "${GITHUB_REPOSITORY}" --pattern release.json --output - 2>/dev/null | jq -r '.agyVersion // empty' || true)"
           fi
-          echo "Upstream latest: ${UPSTREAM_TAG}"
+
+          SHOULD_BUILD="false"
+          if [[ "${ALREADY_RELEASED}" != "true" ]]; then
+            SHOULD_BUILD="true"
+            REASON="new upstream release ${UPSTREAM_TAG}"
+          elif [[ "${{ inputs.force_release }}" == "true" ]]; then
+            SHOULD_BUILD="true"
+            REASON="manual force_release"
+          elif [[ -n "${LATEST_AGY}" && "${LATEST_AGY}" != "${RELEASED_AGY}" ]]; then
+            SHOULD_BUILD="true"
+            REASON="Antigravity CLI updated (${RELEASED_AGY:-unknown} -> ${LATEST_AGY})"
+          else
+            REASON="up to date (cc-desk-tunnel ${UPSTREAM_TAG}, agy ${LATEST_AGY:-unknown})"
+          fi
+
+          echo "already_released=${ALREADY_RELEASED}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "Upstream latest: ${UPSTREAM_TAG} | agy latest: ${LATEST_AGY:-unknown} (released: ${RELEASED_AGY:-none}) | action: ${REASON}"
 
       - name: Exit if already up to date
-        if: steps.check.outputs.already_released == 'true' && inputs.force_release != true
-        run: echo "Release ${{ steps.check.outputs.upstream_tag }} already published on ${{ github.repository }}."
+        if: steps.check.outputs.should_build != 'true'
+        run: echo "Already up to date (${{ steps.check.outputs.upstream_tag }}, agy ${{ steps.check.outputs.agy_version }})."
 
       - name: Checkout antigravity branch
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        if: steps.check.outputs.should_build == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ env.TARGET_BRANCH }}
@@ -57,7 +79,7 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Merge upstream release tag into antigravity
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        if: steps.check.outputs.should_build == 'true'
         id: merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -114,13 +136,13 @@ jobs:
           fi
 
       - name: Setup Node 24
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        if: steps.check.outputs.should_build == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '24'
 
       - name: Install dependencies and verify Antigravity backend
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        if: steps.check.outputs.should_build == 'true'
         id: verify
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
@@ -158,11 +180,12 @@ jobs:
           fi
 
       - name: Package Antigravity server bundle and mirror Windows installer
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        if: steps.check.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
           VERSION: ${{ steps.check.outputs.version }}
+          AGY_VERSION: ${{ steps.check.outputs.agy_version }}
         run: |
           set -euo pipefail
           mkdir -p artifacts/release
@@ -185,28 +208,61 @@ jobs:
           const protocol = Number(/PROTOCOL_VERSION = (\d+)/.exec(readFileSync('packages/protocol/src/index.ts', 'utf8'))[1]);
           const runtime = Number(readFileSync('deploy/docker/runtime-level', 'utf8').trim());
           const commit = process.env.GITHUB_SHA ?? '';
+          const agyVersion = process.env.AGY_VERSION || undefined;
           const names = readdirSync(dir).filter((n) => n !== 'release.json' && n !== 'SHA256SUMS').sort();
           const files = names.map((name) => ({
             name,
             size: statSync(join(dir, name)).size,
             sha256: createHash('sha256').update(readFileSync(join(dir, name))).digest('hex'),
           }));
-          writeFileSync(join(dir, 'release.json'), JSON.stringify({ version, protocol, runtime, commit, files }, null, 2) + '\n');
+          writeFileSync(join(dir, 'release.json'), JSON.stringify({ version, protocol, runtime, commit, ...(agyVersion ? { agyVersion } : {}), files }, null, 2) + '\n');
           writeFileSync(join(dir, 'SHA256SUMS'), files.map((f) => `${f.sha256}  ${f.name}\n`).join(''));
-          console.log('Generated release.json for', version, 'with files:', names);
+          console.log('Generated release.json for', version, 'agy:', agyVersion, 'with files:', names);
           NODE
 
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push prebuilt Antigravity server image to GHCR
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.antigravity
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            AGY_VERSION=${{ steps.check.outputs.agy_version }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/agy-desk-tunnel:${{ steps.check.outputs.version }}
+            ghcr.io/${{ github.repository_owner }}/agy-desk-tunnel:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.agy-version=${{ steps.check.outputs.agy_version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
       - name: Publish GitHub Release on fork
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
+        if: steps.check.outputs.should_build == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
           VERSION: ${{ steps.check.outputs.version }}
+          AGY_VERSION: ${{ steps.check.outputs.agy_version }}
         run: |
           set -euo pipefail
           NOTES="Antigravity Desk Tunnel server release synced with upstream \`${UPSTREAM_REPO}@${UPSTREAM_TAG}\`.
 
-          - Contains the Antigravity CLI (\`agy acp\`) server adapter and matching Web UI.
+          - Contains the Antigravity CLI (\`agy\` ${AGY_VERSION}) server adapter and matching Web UI.
           - Compatible with the unmodified \`cc-desk-tunnel\` ${VERSION} Windows/macOS clients."
           if gh release view "${UPSTREAM_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${UPSTREAM_TAG}" artifacts/release/* --repo "${GITHUB_REPOSITORY}" --clobber
@@ -217,31 +273,3 @@ jobs:
               --title "Antigravity Desk Tunnel ${VERSION}" \
               --notes "${NOTES}"
           fi
-
-      - name: Set up Docker Buildx
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push prebuilt Antigravity server image to GHCR
-        if: steps.check.outputs.already_released != 'true' || inputs.force_release == true
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: deploy/docker/Dockerfile.antigravity
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ghcr.io/${{ github.repository_owner }}/agy-desk-tunnel:${{ steps.check.outputs.version }}
-            ghcr.io/${{ github.repository_owner }}/agy-desk-tunnel:latest
-          labels: |
-            org.opencontainers.image.source=https://github.com/${{ github.repository }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

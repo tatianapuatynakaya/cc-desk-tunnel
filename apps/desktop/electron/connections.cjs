@@ -131,7 +131,40 @@ const shown = (url) => String(url).replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
 // What a connection is called in its window, its tray icon and the other windows.
 function labelOf(base, entry) {
   const login = entry.name ? null : loginOf(base, entry.id);
-  return entry.name || (login ? shown(login.url) : '');
+  return entry.name || identityOf(base, entry.id)?.name || (login ? shown(login.url) : '');
+}
+
+// The identity the connection's service last gave itself (see `serviceIdentitySchema` in the protocol), as its window
+// last saw it: for the other windows to show it, and for the connection's name where the user gave none.
+const identityFile = (base, id) => path.join(directory(base, id), 'identity.json');
+const COLORS = [
+  'violet',
+  'blue',
+  'cyan',
+  'green',
+  'lime',
+  'yellow',
+  'orange',
+  'red',
+  'pink',
+  'gray',
+];
+function identityOf(base, id) {
+  const value = readJson(identityFile(base, id));
+  if (
+    !value ||
+    typeof value.name !== 'string' ||
+    !value.name.trim() ||
+    value.name.length > 40 ||
+    !COLORS.includes(value.color) ||
+    (value.mark !== undefined && (typeof value.mark !== 'string' || value.mark.length > 16))
+  )
+    return undefined;
+  return { name: value.name, color: value.color, ...(value.mark ? { mark: value.mark } : {}) };
+}
+function saveIdentity(base, id, identity) {
+  if (!identity) rmSync(identityFile(base, id), { force: true });
+  else replace(identityFile(base, id), identity);
 }
 
 // Each process writes its ID into its profile while it runs. An ID the system gave to another program since
@@ -261,6 +294,7 @@ function accounts(base) {
       return {
         ...entry,
         label: labelOf(base, entry),
+        identity: identityOf(base, entry.id),
         url: login?.url ?? '',
         fingerprint: String(login?.fingerprint ?? ''),
         mode: login?.mode === 'local' ? 'local' : 'remote',
@@ -305,9 +339,11 @@ function remove(base, id) {
     entries.filter((entry) => entry.id !== id),
   );
   rmSync(directory(base, id), { recursive: true, force: true });
-  try {
-    rmSync(partition(base, id), { recursive: true, force: true });
-  } catch {}
+  // The window's storage, and that of its built-in browser (see browser.mjs).
+  for (const name of [id, `browser-${id}`])
+    try {
+      rmSync(partition(base, name), { recursive: true, force: true });
+    } catch {}
 }
 
 // What a start of the program asks for: a connection named to sign in to, at once with `--sign-in`.
@@ -347,7 +383,7 @@ function tidy(base, now = Date.now()) {
   const partitions = path.join(base, 'Partitions');
   const known = new Set(list(base).map((entry) => entry.id));
   for (const name of existsSync(partitions) ? readdirSync(partitions) : [])
-    if (idPattern.test(name) && !known.has(name))
+    if (idPattern.test(name.replace(/^browser-/, '')) && !known.has(name.replace(/^browser-/, '')))
       try {
         rmSync(path.join(partitions, name), { recursive: true, force: true });
       } catch {}
@@ -534,6 +570,7 @@ module.exports = {
   create,
   directory,
   find,
+  identityOf,
   isPrimaryDesktop,
   labelOf,
   legacyProjects,
@@ -551,6 +588,7 @@ module.exports = {
   rename,
   role,
   running,
+  saveIdentity,
   serviceKey,
   setAutoLogin,
   shed,

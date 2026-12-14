@@ -8,7 +8,8 @@ import type { TranscriptView } from './transcriptView.ts';
 // Choices that belong to this computer and never reach the service: what is pinned and folded, which events raise
 // a notification, and the keyboard shortcuts. The windows of the computer's
 // connections share them (see shared.ts).
-export type NotifyKind = 'done' | 'failed' | 'approval' | 'question' | 'schedule' | 'connection';
+export type NotifyKind =
+  'done' | 'failed' | 'approval' | 'question' | 'schedule' | 'connection' | 'memory';
 import { connectionWaits, waitRange } from './setting-fields.ts';
 import type { ConnectionWaits } from './setting-fields.ts';
 export { connectionWaits, waitRange };
@@ -29,6 +30,9 @@ export type Prefs = {
   // the computer's id, a line break and the folder's pathKey(), and the sessions with no project by the
   // computer's id and a line break.
   collapsedElsewhere: string[];
+  // The other computers, by id, whose sessions open without the bar that says commands run there: the message box
+  // names the computer instead, and brings the bar back.
+  awayBarClosed: string[];
   notify: { enabled: boolean; sound: boolean; quietDevices: string[] } & Record<
     NotifyKind,
     boolean
@@ -43,6 +47,9 @@ export type Prefs = {
   stats: { enabled: boolean; summary: Record<string, boolean> };
   // Whether the quota used is shown beside the message box.
   quota: boolean;
+  // Whether Enter queues the message while a run goes on; the queue shortcut and holding the send button then send it
+  // at once.
+  enterQueues: boolean;
   // Whether the service is to keep the plan quota current while runs go on, reading it once a minute; off, the
   // quota shown is what the replies carry (see `quota.watch`).
   quotaReads: boolean;
@@ -79,6 +86,7 @@ const defaults: Prefs = {
   collapsedProjects: [],
   elsewhereOpen: false,
   collapsedElsewhere: [],
+  awayBarClosed: [],
   notify: {
     enabled: true,
     sound: true,
@@ -88,6 +96,7 @@ const defaults: Prefs = {
     question: true,
     schedule: true,
     connection: true,
+    memory: true,
     quietDevices: [],
   },
   shortcuts: { enabled: true, keys: {} },
@@ -95,6 +104,7 @@ const defaults: Prefs = {
   bypassPermissions: false,
   stats: { enabled: false, summary: {} },
   quota: false,
+  enterQueues: false,
   quotaReads: true,
   view: defaultView,
   sessionBar: { enabled: false, summary: {} },
@@ -125,6 +135,7 @@ export function readPrefs(saved: any = shared('prefs') ?? stored()): Prefs {
       collapsedProjects: strings(saved.collapsedProjects),
       elsewhereOpen: saved.elsewhereOpen === true,
       collapsedElsewhere: strings(saved.collapsedElsewhere),
+      awayBarClosed: strings(saved.awayBarClosed),
       notify: {
         ...defaults.notify,
         ...savedNotify,
@@ -151,6 +162,7 @@ export function readPrefs(saved: any = shared('prefs') ?? stored()): Prefs {
       ) as ConnectionWaits,
       bypassPermissions: saved.bypassPermissions === true,
       quota: saved.quota === true,
+      enterQueues: saved.enterQueues === true,
       quotaReads: saved.quotaReads !== false,
       view: {
         mode: viewModes.find((mode) => mode === saved.view?.mode) ?? defaultView.mode,

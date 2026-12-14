@@ -3,7 +3,8 @@
     "background": "Background tasks",
     "running": "Running",
     "question": "Waiting for an answer",
-    "approval": "Waiting for approval"
+    "approval": "Waiting for approval",
+    "queuePaused": "Queue paused"
   },
   "unknownDevice": "Unknown computer",
   "showMore_one": "Show all ({{count}} more)",
@@ -73,7 +74,8 @@
       "approval": "Approval",
       "question": "Question",
       "schedule": "Scheduled task",
-      "connection": "Connection"
+      "connection": "Connection",
+      "memory": "Memory"
     },
     "title": "Notifications",
     "unread_one": "Notifications ({{count}} unread)",
@@ -93,7 +95,10 @@
     "disconnected": "Connection lost",
     "scheduleNotSent": "Scheduled task not sent",
     "scheduleOutcome": "{{name}}: {{text}}",
-    "mute": "Mute this session"
+    "mute": "Mute this session",
+    "memoryShared": "“{{name}}” now shares its memory",
+    "memorySharedBody": "It has the same repository as {{projects}}, so they share one memory. Click to see it or undo it.",
+    "memorySharedSeparator": ", "
   },
   "bar": {
     "account": "Account · {{name}}",
@@ -131,10 +136,22 @@
   "mute": "Mute",
   "unmute": "Unmute",
   "muted": "Muted",
+  "queued_one": "{{count}} queued",
+  "queued_other": "{{count}} queued",
+  "queuedPaused_one": "{{count}} queued, paused",
+  "queuedPaused_other": "{{count}} queued, paused",
   "deviceActions": "Computer actions · {{name}}",
   "quietThisDevice": "Don’t notify here",
   "unquietThisDevice": "Notify here again",
   "deviceQuiet": "Not notifying for “{{name}}” here; click to resume",
   "quietDevice": "Don’t notify for “{{name}}” here",
-  "unquietDevice": "Notify for “{{name}}” here"
+  "unquietDevice": "Notify for “{{name}}” here",
+  "identity": {
+    "button": "Service: {{name}}",
+    "menu": "Connections",
+    "current": "Current",
+    "open": "Open",
+    "newLogin": "Sign in to another service…",
+    "edit": "Service identity…"
+  }
 }

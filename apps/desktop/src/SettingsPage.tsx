@@ -4,6 +4,7 @@ import { platformOf } from '@cc-desk-tunnel/protocol';
 import type { Plugin } from '@cc-desk-tunnel/protocol';
 import { languageChoices, languageNames } from '@cc-desk-tunnel/i18n';
 import {
+  AppWindow,
   ArrowLeft,
   Bell,
   Blocks,
@@ -11,6 +12,7 @@ import {
   FileText,
   Globe,
   Hourglass,
+  Tag,
   Info,
   Keyboard,
   LogOut,
@@ -40,6 +42,7 @@ import { GithubMark, openProject, project } from './project.tsx';
 import { selfUpdating, updatePolicy } from './client-update-policy.ts';
 import GlobalInstructions from './GlobalInstructions.tsx';
 import IdleCompactionSettings from './IdleCompactionSettings.tsx';
+import IdentitySettings from './IdentitySettings.tsx';
 import PluginSettings, { pluginEventName } from './PluginSettings.tsx';
 import SettingsPanel from './SettingsPanel.tsx';
 import { useShared } from './shared.ts';
@@ -47,9 +50,12 @@ import type { Account } from './shared.ts';
 import ShellSettings from './ShellSettings.tsx';
 import ForwardSettings from './ForwardSettings.tsx';
 import McpSettings, { DeviceMcpSettings } from './McpSettings.tsx';
+import BrowserSettings from './BrowserSettings.tsx';
+import { hasBrowser } from './browser.ts';
 import ShortcutSettings from './ShortcutSettings.tsx';
+import { keyFor, show } from './shortcuts.ts';
 import HelpLink from './HelpLink.tsx';
-import { IconButton, Page, PageHelp, Row, SettingsHeading, Switch } from './ui.tsx';
+import { SettingText, IconButton, Page, PageHelp, Row, SettingsHeading, Switch } from './ui.tsx';
 import type { MenuItem } from './ui.tsx';
 
 export type Section =
@@ -58,8 +64,10 @@ export type Section =
   | 'connection'
   | 'forwards'
   | 'mcp'
+  | 'browser'
   | 'notifications'
   | 'shortcuts'
+  | 'identity'
   | 'context'
   | 'shell'
   | 'web'
@@ -79,8 +87,10 @@ export const sections: { id: Section; group: Group; icon: typeof Bell }[] = [
   { id: 'connection', group: 'local', icon: Cable },
   { id: 'forwards', group: 'local', icon: Waypoints },
   { id: 'mcp', group: 'local', icon: Blocks },
+  { id: 'browser', group: 'local', icon: AppWindow },
   { id: 'notifications', group: 'local', icon: Bell },
   { id: 'shortcuts', group: 'local', icon: Keyboard },
+  { id: 'identity', group: 'server', icon: Tag },
   { id: 'context', group: 'server', icon: Hourglass },
   { id: 'shell', group: 'server', icon: SquareTerminal },
   { id: 'web', group: 'server', icon: Globe },
@@ -103,8 +113,10 @@ const pageHelp: Partial<Record<Section, string>> = {
   connection: 'execution#waits',
   forwards: 'forwards',
   mcp: 'mcp',
+  browser: 'built-in-browser',
   notifications: 'background',
   shortcuts: 'conversation',
+  identity: 'background#identity',
   context: 'context',
   shell: 'execution#shell',
   web: 'browser',
@@ -118,7 +130,15 @@ const pageHelp: Partial<Record<Section, string>> = {
 const localScope = (t: T, browser: boolean) =>
   t(browser ? 'settings:scope.browser' : 'settings:scope.local');
 // The events that may raise a notification, each with what it is (settings:notify.<kind>).
-const kinds: NotifyKind[] = ['done', 'failed', 'approval', 'question', 'schedule', 'connection'];
+const kinds: NotifyKind[] = [
+  'done',
+  'failed',
+  'approval',
+  'question',
+  'schedule',
+  'connection',
+  'memory',
+];
 
 // The language of this computer's windows, a choice of the computer like the colours. A language is named in
 // itself, as lists of languages do, so that it is found whatever language the window is in.
@@ -647,25 +667,45 @@ function General({
 
 function Appearance({ browser }: { browser: boolean }) {
   const t = useT();
-  const { quota } = usePrefs();
+  const prefs = usePrefs();
+  const { quota, enterQueues } = prefs;
+  const otherKey = prefs.shortcuts.enabled ? keyFor(prefs, 'queueSend') : '';
   return (
     <Page title={sectionName(t, 'appearance')} intro={localScope(t, browser)}>
       <LanguageSettings />
       <ThemeSettings />
-      {window.desktop && (
-        <>
-          <h2 className="page-heading">{t('settings:input.heading')}</h2>
-          <div className="card">
-            <Row title={t('settings:input.quota')} detail={t('settings:input.quotaDetail')}>
-              <Switch
-                label={t('settings:input.quota')}
-                checked={quota}
-                onChange={(value) => setPrefs((prefs) => ({ ...prefs, quota: value }))}
-              />
-            </Row>
-          </div>
-        </>
-      )}
+      <h2 className="page-heading">{t('settings:input.heading')}</h2>
+      <div className="settings-list card">
+        {window.desktop && (
+          <Row title={t('settings:input.quota')} detail={t('settings:input.quotaDetail')}>
+            <Switch
+              label={t('settings:input.quota')}
+              checked={quota}
+              onChange={(value) => setPrefs((prefs) => ({ ...prefs, quota: value }))}
+            />
+          </Row>
+        )}
+        <label>
+          <SettingText
+            title={t('settings:input.enter')}
+            help="conversation"
+            detail={t(otherKey ? 'settings:input.enterDetail' : 'settings:input.enterDetailHold', {
+              key: show(t, otherKey),
+              other: t(enterQueues ? 'session:queue.now' : 'session:queue.queue'),
+            })}
+          />
+          <select
+            aria-label={t('settings:input.enter')}
+            value={enterQueues ? 'queue' : 'now'}
+            onChange={({ target }) =>
+              setPrefs((prefs) => ({ ...prefs, enterQueues: target.value === 'queue' }))
+            }
+          >
+            <option value="now">{t('session:queue.now')}</option>
+            <option value="queue">{t('session:queue.queue')}</option>
+          </select>
+        </label>
+      </div>
       <TranscriptViewSettings />
       <ReplyStats />
       <SessionBarSettings />
@@ -1184,6 +1224,7 @@ export default function SettingsPage({
         (item.id !== 'connection' || window.desktop) &&
         (item.id !== 'forwards' || (!!window.desktop?.forwards && native && !back)) &&
         (item.id !== 'mcp' || ((!!window.desktop?.mcp || !!browser) && native && !back)) &&
+        (item.id !== 'browser' || (hasBrowser() && !back)) &&
         (item.id !== 'install' ||
           (browser && /Android.*Mobile|iPhone|iPod/i.test(navigator.userAgent))) &&
         (!browser || !['context', 'claude', 'instructions'].includes(item.id)) &&
@@ -1273,6 +1314,10 @@ export default function SettingsPage({
                 intro={t('settings:simulation.instructions')}
               />
             )
+          ) : section === 'identity' ? (
+            <Page title={sectionName(t, 'identity')} intro={t('settings:scope.everyDevice')}>
+              <IdentitySettings client={client} />
+            </Page>
           ) : section === 'context' ? (
             <Page title={sectionName(t, 'context')} intro={t('settings:scope.everyDevice')}>
               <IdleCompactionSettings client={client} />
@@ -1314,6 +1359,8 @@ export default function SettingsPage({
                 <McpSettings client={client} url={form.url} />
               </Page>
             )
+          ) : section === 'browser' ? (
+            <BrowserSettings />
           ) : section === 'notifications' ? (
             <Notices client={client} plugins={plugins} browser={browser} server={!back} go={go} />
           ) : section === 'shortcuts' ? (

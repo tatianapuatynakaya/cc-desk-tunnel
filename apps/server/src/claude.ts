@@ -13,10 +13,12 @@ import type {
   NativeMetrics,
   PermissionMode,
   PlanMode,
+  Session,
 } from '@cc-desk-tunnel/protocol';
 import { phrase } from '@cc-desk-tunnel/i18n';
 import { said } from './errors.ts';
-import { sessionPrompt } from './session-prompt.ts';
+import { sessionPrompt, withHelpRead } from './session-prompt.ts';
+import { withMemory } from './shared-memory.ts';
 import type { SessionMcpPrompt } from './session-prompt.ts';
 import { autoModeRules, withAutoMode } from './auto-mode.ts';
 import type { AutoModeRules } from './auto-mode.ts';
@@ -34,6 +36,7 @@ import { removalAsk } from './removal-hook.ts';
 import { countdownOff } from './approval-countdown.ts';
 import { children, expendable } from './memory.ts';
 import { failedInjectedMcps } from './mcp.ts';
+import { withSettings } from './credentials.ts';
 
 // Whether the native session is on record once a run or a terminal let it go, for the clients to offer compacting it.
 // It is recorded last, so that the page of history a client opens the session with holds it.
@@ -49,6 +52,40 @@ export function nativeContext(sessionId: string, info: SDKSessionInfo | undefine
     persisted: !!info,
     updatedAt: info ? new Date(info.lastModified).toISOString() : undefined,
   } satisfies EventPayload;
+}
+
+// The title the CLI gives a session (`summary`: one set with /rename, the one it wrote itself, or the first prompt),
+// which the session takes while its title is automatic.
+export function nativeTitle(info: SDKSessionInfo | undefined) {
+  const title = info?.summary?.trim().slice(0, 120);
+  return title ? ({ type: 'native.title', title } satisfies EventPayload) : undefined;
+}
+
+// What a terminal's turn tells of the session's title: a title the session does not have yet, only while its title is
+// automatic. A terminal stays open over many turns, so it is told as each ends, not once as a chat run ends.
+export function terminalTitle(
+  session: Pick<Session, 'title' | 'autoTitle'>,
+  info: SDKSessionInfo | undefined,
+) {
+  const title = session.autoTitle ? nativeTitle(info) : undefined;
+  return title && title.title !== session.title ? title : undefined;
+}
+
+// The name the user gave a session, none while its title is automatic. A session that starts with one tells its CLI
+// (the SDK's `title`, the terminal's --name), which writes it in its record as a /rename would: a session named in
+// a window before its first run would otherwise go by the CLI's own title there (its terminal's title, /resume).
+// Later renames in a window are written to the record as they are made.
+export const givenTitle = (session: Pick<Session, 'title' | 'autoTitle'>) =>
+  session.autoTitle ? undefined : session.title;
+
+// A name the user gave the session in the CLI itself (/rename). It is theirs as one given in a window is: the session
+// takes it whatever its title was, and its title is automatic no more. A window's rename is written to the CLI's
+// record too, so the two differ only when the CLI's is the later one.
+export function renamedInCli(session: Pick<Session, 'title'>, info: SDKSessionInfo | undefined) {
+  const title = info?.customTitle?.trim().slice(0, 120);
+  return title && title !== session.title
+    ? ({ type: 'native.title', title } satisfies EventPayload)
+    : undefined;
 }
 
 // Whether reasoning summaries are asked for: only when the setting is on, as in the interactive CLI, whose
@@ -69,8 +106,10 @@ export type ClaudeOptions = {
   pricingPath?: string;
   maxTurns?: number;
   contextRetentionDays?: number;
-  // Added to the CLI's inherited environment; set by the service for its usage collector.
+  // Added to the CLI's inherited environment; set by the service for its usage collector and the credential in use.
   environment?: Record<string, string>;
+  // Settings of the service's own over the provider's: those of the credential in use (credentials.ts).
+  settings?: Record<string, unknown>;
   // The help of CC Desk Tunnel as Markdown (scripts/help-markdown.mjs), where the build put it: the prompt points
   // Claude to it, and it may read it there without asking.
   help?: string;
@@ -79,19 +118,38 @@ export type ClaudeOptions = {
   confinement?: Confinement;
 };
 // The settings the CLI starts with: the provider's file, read here as a confined CLI cannot read it, and for a
-// session the rules that tell auto mode of the user's computers (see auto-mode.ts).
-export function cliSettings(settingsPath: string | undefined, rules?: AutoModeRules) {
+// session the rules that tell auto mode of the user's computers (see auto-mode.ts) and the rule that lets it read the
+// help (see `withHelpRead`), the memory it shares with other projects, if it does (see shared-memory.ts), and the
+// settings of the credential in use (see `credentialLaunch`).
+export function cliSettings(
+  settingsPath: string | undefined,
+  rules?: AutoModeRules,
+  help?: string,
+  memory?: string,
+  credential?: Record<string, unknown>,
+) {
+  if (!settingsPath && !rules && !help && !memory && !credential) return undefined;
   const settings: Record<string, unknown> = settingsPath
     ? JSON.parse(readFileSync(settingsPath, 'utf8'))
     : {};
-  return rules ? withAutoMode(settings, rules) : settingsPath ? settings : undefined;
+  return withSettings(
+    withMemory(withHelpRead(rules ? withAutoMode(settings, rules) : settings, help), memory),
+    credential,
+  );
 }
 
-// Device-local MCP servers coexist with the server's user/project/plugin MCPs (never set strictMcpConfig).
+// Device-local MCP servers coexist with the server's user/project/plugin MCPs (never set strictMcpConfig). They go on
+// the command line, which every CLI reads: the SDK's default sends them over stdin, which a CLI older than 2.1.326 the
+// user may have chosen cannot read, and the session does not start. They hold loopback addresses, the project's path
+// and the session's ID, no credential.
 export function sdkMcpOptions(
   mcpServers?: Record<string, McpHttpServerConfig>,
-): { mcpServers: Record<string, McpHttpServerConfig> } | Record<string, never> {
-  return mcpServers && Object.keys(mcpServers).length ? { mcpServers } : {};
+):
+  | { mcpServers: Record<string, McpHttpServerConfig>; mcpServersDelivery: 'argv' }
+  | Record<string, never> {
+  return mcpServers && Object.keys(mcpServers).length
+    ? { mcpServers, mcpServersDelivery: 'argv' }
+    : {};
 }
 export type ClaudeRun = {
   sessionId: string;
@@ -106,6 +164,8 @@ export type ClaudeRun = {
   input: NativeInput;
   dataDir: string;
   resume: boolean;
+  // The name the user gave the session, for a session that starts (see `givenTitle`).
+  title?: string;
   signal: AbortSignal;
   emit: (event: EventPayload) => void;
   // Asks the user about a tool call. A question Claude asks comes back with the answers chosen, or with how it went
@@ -131,8 +191,12 @@ export type ClaudeRun = {
   mcpDisplayNames?: Record<string, string>;
   // Device key + computer name included in the system prompt only when device MCPs are injected.
   mcpPrompt?: SessionMcpPrompt;
-  // Called on `system.init` with the sorted names of injected device MCPs that reported `failed`.
+  // The memory of the project's group, when it has one (see `SessionStore.memoryOf`).
+  memory?: { directory: string; shared: boolean };
+  // Called with the sorted names of injected MCPs that reported `failed`.
   onMcpFailed?: (failed: string[]) => void;
+  // Reconcile changes made before the CLI was ready to update its MCP servers.
+  onMcpReady?: () => void;
   // Told when Claude has finished its turn and the run goes on only for background tasks, and when it resumes.
   waiting: (background: boolean) => void;
   // Told when a turn ends: the figures so far for the user message the turn answered. A turn that a background task
@@ -169,8 +233,7 @@ export type ClaudeRun = {
     refresh?: (asked?: boolean) => Promise<void>;
     stopTask?: (taskId: string) => Promise<void>;
     backgroundTask?: (toolId: string) => Promise<boolean>;
-    // Puts the session computer's local MCP servers in place of those the run has, as the computer now offers
-    // them; nothing is done when they are the same.
+    // Replaces this run's injected MCP servers when the device or session registration changes.
     setMcpServers?: (
       servers: Record<string, McpHttpServerConfig>,
       displayNames: Record<string, string>,
@@ -361,11 +424,13 @@ export async function runClaude(
             run.execution,
             options.help,
             run.mcpPrompt,
+            run.memory?.shared,
           ),
           snapshot: false,
         },
-        ...(options.help ? { additionalDirectories: [options.help] } : {}),
-        ...(run.resume ? { resume: run.sessionId } : { sessionId: run.sessionId }),
+        ...(run.resume
+          ? { resume: run.sessionId }
+          : { sessionId: run.sessionId, ...(run.title && { title: run.title }) }),
         model: run.model ?? options.model,
         effort: run.effort ?? undefined,
         // Newer models return no reasoning text unless a summary is asked for; headless runs ignore the
@@ -375,7 +440,14 @@ export async function runClaude(
         settings: cliSettings(
           options.settingsPath,
           autoModeRules(run.projectPath, run.execution, cwd),
+          options.help,
+          run.memory?.directory,
+          options.settings,
         ),
+        // On the command line, as every CLI reads them; over stdin needs CLI 2.1.327 or later, and an older one the
+        // user may have chosen would not start. The service's own hold no credential: an API key reaches the CLI in
+        // its environment (see `credentialLaunch`). Said, it also keeps the SDK from warning that the default changes.
+        settingsDelivery: 'argv',
         settingSources: ['user', 'project', 'local'],
         hooks: {
           // Claude Code asks about a removal of a drive, a home folder or the project in any permission mode, but sees
@@ -501,22 +573,28 @@ export async function runClaude(
     run.controls.stopTask = (taskId) => running.stopTask(taskId);
     run.controls.backgroundTask = (toolId) => running.backgroundTasks(toolId);
     let mcpKey = JSON.stringify(run.mcpServers ?? {});
-    run.controls.setMcpServers = async (servers, displayNames) => {
-      const key = JSON.stringify(servers);
-      if (key === mcpKey) return;
-      mcpKey = key;
-      run.mcpServers = servers;
-      run.mcpDisplayNames = displayNames;
-      const { errors } = await running.setMcpServers(servers);
-      if (!run.signal.aborted && run.onMcpFailed)
-        run.onMcpFailed(
-          failedInjectedMcps(
-            Object.keys(errors).map((name) => ({ name, status: 'failed' })),
-            servers,
-            displayNames,
-          ),
-        );
+    let mcpUpdate = Promise.resolve();
+    run.controls.setMcpServers = (servers, displayNames) => {
+      const update = mcpUpdate.then(async () => {
+        const key = JSON.stringify(servers);
+        if (run.signal.aborted || key === mcpKey) return;
+        const { errors } = await running.setMcpServers(servers);
+        mcpKey = key;
+        run.mcpServers = servers;
+        run.mcpDisplayNames = displayNames;
+        if (!run.signal.aborted && run.onMcpFailed)
+          run.onMcpFailed(
+            failedInjectedMcps(
+              Object.keys(errors).map((name) => ({ name, status: 'failed' })),
+              servers,
+              displayNames,
+            ),
+          );
+      });
+      mcpUpdate = update.catch(() => {});
+      return update;
     };
+    run.onMcpReady?.();
     run.controls.refresh = async (asked) => {
       const payload = await nativeMetrics(running, undefined, {
         quota: quotaOf(login, asked),
@@ -706,8 +784,8 @@ export async function runClaude(
   }
   const context = await getSessionInfo(run.sessionId, { dir: cwd });
   run.emit(nativeContext(run.sessionId, context));
-  if (context?.summary?.trim())
-    run.emit({ type: 'native.title', title: context.summary.trim().slice(0, 120) });
+  const title = nativeTitle(context);
+  if (title) run.emit(title);
   for (const tool of mapper.tools.values())
     if (!tool.finished) {
       const { message: output, phrase: note } = said(phrase('service:tool.endedUnknown'));
@@ -770,7 +848,14 @@ export async function readNativeStatus(
         pathToClaudeCodeExecutable: options.executable,
         ...(saved ? { resume: sessionId } : {}),
         abortController: controller,
-        settings: cliSettings(options.settingsPath),
+        settings: cliSettings(
+          options.settingsPath,
+          undefined,
+          undefined,
+          undefined,
+          options.settings,
+        ),
+        settingsDelivery: 'argv',
         settingSources: ['user', 'project', 'local'],
         env: { ...cliDefaults, ...globalThis.process.env, ...options.environment },
       },

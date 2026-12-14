@@ -15,11 +15,12 @@ import { fileURLToPath } from 'node:url';
 export const LAUNCHER = fileURLToPath(new URL('landlock-run.py', import.meta.url));
 
 // The entries of the data directory that Claude Code, its commands and the plugins work in: the sessions' native
-// directories, their SSH configurations and the doors of the devices they reach, the terminals' hooks and settings,
-// and the plugins with their data. The service makes them before anything is confined, as one made later would be
-// out of reach.
+// directories and the memory groups of projects share, their SSH configurations and the doors of the devices they
+// reach, the terminals' hooks and settings, and the plugins with their data. The service makes them before anything is
+// confined, as one made later would be out of reach.
 export const OPEN_IN_DATA = [
   'native',
+  'memory',
   'session-ssh',
   'devices',
   'terminals',
@@ -95,12 +96,17 @@ export function confined({ python, rules }: Confinement, argv: string[]) {
 }
 
 // The program the service starts Claude Code with when it is confined: a script that runs the CLI found now, in a
-// directory of the data directory closed to what it starts.
-export function confinedCli(dataDir: string, confinement: Confinement, executable: string) {
+// directory of the data directory closed to what it starts. `name` tells apart the launchers of several versions.
+export function confinedCli(
+  dataDir: string,
+  confinement: Confinement,
+  executable: string,
+  name = 'claude',
+) {
   const directory = join(dataDir, 'launchers');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const path = join(directory, 'claude');
+  const path = join(directory, name);
   const next = `${path}.${randomBytes(6).toString('hex')}`;
   writeFileSync(
     next,

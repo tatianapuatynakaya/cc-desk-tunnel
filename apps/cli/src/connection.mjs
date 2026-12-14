@@ -56,6 +56,7 @@ export class Service extends EventEmitter {
     log = () => {},
   }) {
     const service = new Service();
+    service.url = new URL(url).href;
     service.tunnel = tunnel;
     service.bridge = await openProxyBridge(
       { url, fingerprint, waits, tunnel },
@@ -122,8 +123,12 @@ export class Service extends EventEmitter {
           for (const session of message.sessions) this.sessions.set(session.id, session);
           this.projects = message.projects;
           this.connectionId = message.connectionId;
+          this.serverDeviceId = message.serverDeviceId;
           this.version = message.version;
           this.update = message.update;
+          this.identity = message.identity;
+          // A simulated service makes no model requests and counts none.
+          this.adapter = message.adapter;
           resolve();
         } else if (message.type === 'connection.error') {
           this.error = message;
@@ -135,7 +140,11 @@ export class Service extends EventEmitter {
           );
         } else if (message.type === 'session.updated')
           this.sessions.set(message.session.id, message.session);
-        else if (message.type === 'session.deleted') this.sessions.delete(message.sessionId);
+        else if (message.type === 'identity.state') this.identity = message.identity ?? undefined;
+        else if (message.type === 'account.state') {
+          const { type: _type, ...account } = message;
+          this.account = account;
+        } else if (message.type === 'session.deleted') this.sessions.delete(message.sessionId);
         else if (message.type === 'devices') this.devices = message.devices;
         else if (message.type === 'projects') this.projects = message.projects;
         else if (message.type === 'service.update') {

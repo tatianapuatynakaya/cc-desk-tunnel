@@ -3,7 +3,8 @@
     "background": "后台任务",
     "running": "运行中",
     "question": "等待回答",
-    "approval": "等待审批"
+    "approval": "等待审批",
+    "queuePaused": "队列已暂停"
   },
   "unknownDevice": "未知设备",
   "showMore_other": "展开显示（还有 {{count}} 个）",
@@ -72,7 +73,8 @@
       "approval": "审批",
       "question": "提问",
       "schedule": "定时任务",
-      "connection": "连接"
+      "connection": "连接",
+      "memory": "记忆"
     },
     "title": "通知",
     "unread_other": "通知（{{count}} 条未读）",
@@ -91,7 +93,10 @@
     "disconnected": "连接中断",
     "scheduleNotSent": "定时任务未发出",
     "scheduleOutcome": "{{name}}：{{text}}",
-    "mute": "此会话免打扰"
+    "mute": "此会话免打扰",
+    "memoryShared": "「{{name}}」开始和别的项目共用记忆",
+    "memorySharedBody": "和 {{projects}} 是同一仓库地址，自动共用一份记忆。点这里查看或取消。",
+    "memorySharedSeparator": "、"
   },
   "bar": {
     "account": "账号 · {{name}}",
@@ -129,10 +134,20 @@
   "mute": "免打扰",
   "unmute": "取消免打扰",
   "muted": "已设免打扰",
+  "queued_other": "排着 {{count}} 条",
+  "queuedPaused_other": "排着 {{count}} 条，已暂停",
   "deviceActions": "电脑操作 · {{name}}",
   "quietThisDevice": "这里不提醒",
   "unquietThisDevice": "恢复这里提醒",
   "deviceQuiet": "这里不提醒“{{name}}”的会话，点击恢复",
   "quietDevice": "这里不提醒“{{name}}”的会话",
-  "unquietDevice": "恢复提醒“{{name}}”的会话"
+  "unquietDevice": "恢复提醒“{{name}}”的会话",
+  "identity": {
+    "button": "服务端：{{name}}",
+    "menu": "连接",
+    "current": "当前",
+    "open": "已打开",
+    "newLogin": "登录其他服务端…",
+    "edit": "服务端标识…"
+  }
 }

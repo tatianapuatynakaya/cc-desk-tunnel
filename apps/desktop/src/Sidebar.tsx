@@ -8,6 +8,7 @@ import {
   Folder,
   FolderOpen,
   Laptop,
+  ListOrdered,
   Pin,
   Plus,
   Search,
@@ -30,7 +31,10 @@ import type { MenuPosition } from './ui.tsx';
 import HelpLink from './HelpLink.tsx';
 
 function activity(t: T, session: Session) {
-  if (!session.activeRun) return ago(t, Date.parse(session.updatedAt));
+  if (!session.activeRun)
+    return session.queued?.paused
+      ? t('nav:activity.queuePaused')
+      : ago(t, Date.parse(session.updatedAt));
   if (session.activeRun.surface === 'terminal') return terminalState(t, session.activeRun.activity);
   if (session.activeRun.waiting === 'background') return t('nav:activity.background');
   if (session.activeRun.status !== 'awaiting_approval') return t('nav:activity.running');
@@ -69,6 +73,7 @@ export default function Sidebar({
   select,
   openSettingsSection,
   openBgService,
+  openMemory,
   newSession,
   addProject,
   createInProject,
@@ -101,6 +106,7 @@ export default function Sidebar({
   select: (sessionId: string) => void;
   openSettingsSection?: (section: 'mcp') => void;
   openBgService?: (target: { deviceId?: string; name: string }) => void;
+  openMemory?: (project: { deviceId: string; path: string }) => void;
   newSession: () => void;
   addProject: () => void;
   createInProject: (path: string) => void;
@@ -307,6 +313,21 @@ export default function Sidebar({
               <BellOff />
             </span>
           )}
+          {session.queued && (
+            <span
+              className={`session-queued${session.queued.paused ? ' paused' : ''}`}
+              role="img"
+              aria-label={t(session.queued.paused ? 'nav:queuedPaused' : 'nav:queued', {
+                count: session.queued.count,
+              })}
+              title={t(session.queued.paused ? 'nav:queuedPaused' : 'nav:queued', {
+                count: session.queued.count,
+              })}
+            >
+              <ListOrdered />
+              {session.queued.count}
+            </span>
+          )}
           {session.activeRun && (
             <span className={`running-dot${breathing(session.activeRun) ? ' breathing' : ''}`} />
           )}
@@ -347,6 +368,7 @@ export default function Sidebar({
           open={select}
           openSettings={openSettingsSection}
           openBgService={openBgService}
+          openMemory={openMemory}
         />
         <IconButton
           title={searching ? t('nav:closeSearch') : t('nav:search')}

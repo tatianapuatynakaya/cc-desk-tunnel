@@ -58,6 +58,10 @@ const said: [ReturnType<typeof phrase>, string][] = [
     `令牌已生成但无法保存：${'EACCES'}`,
   ],
   [
+    phrase('service:account.apiKeySaveFailed', { detail: 'EACCES' }),
+    `无法保存 API key：${'EACCES'}`,
+  ],
+  [
     phrase('service:instructions.tooLong', { count: 64000 }),
     `全局说明超过 ${64000} 字，请在 ccdt 里用 /memory 编辑。`,
   ],
@@ -146,6 +150,25 @@ const said: [ReturnType<typeof phrase>, string][] = [
   [
     phrase('service:update.notFinished', { version: '0.3.20', reason: 'npm ERR!' }),
     `升级没有完成，仍在运行 ${'0.3.20'}：${'npm ERR!'}`,
+  ],
+  [
+    phrase('service:claudeVersions.checkFailed', { reason: 'getaddrinfo ENOTFOUND' }),
+    `没能查到 Claude Code 的最新版本：getaddrinfo ENOTFOUND`,
+  ],
+  [
+    phrase('service:claudeVersions.unknownLatest', { found: 'beta' }),
+    `npm 没有给出最新版本号：beta`,
+  ],
+  [
+    phrase('service:claudeVersions.installFailed', {
+      version: '9.9.9',
+      reason: 'notarget No matching version found',
+    }),
+    `Claude Code 9.9.9 没有装上：notarget No matching version found`,
+  ],
+  [
+    phrase('service:claudeVersions.wrongVersion', { version: '2.1.401', found: '2.1.999' }),
+    `装好的程序报告版本是 2.1.999，不是 2.1.401。`,
   ],
   // Plugins came with phrases: what they say is said here as it reads.
   [

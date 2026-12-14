@@ -36,6 +36,10 @@ declare global {
       forgetAccount: (id: string) => Promise<import('./shared.ts').Account[]>;
       // A sign-in page in a window of its own, as starting the program again opens.
       newLoginWindow: () => Promise<void>;
+      // What the window's service calls itself, kept with the connection for the other windows and the title.
+      setIdentity?: (
+        identity: import('@cc-desk-tunnel/protocol').ServiceIdentity | null,
+      ) => Promise<void>;
       chooseProject: () => Promise<string | null>;
       asOnDisk: (path: string) => Promise<string>;
       // Whether each folder is on this computer, in the order given.
@@ -181,6 +185,13 @@ declare global {
         remove: (name: string) => Promise<boolean>;
         onChanged: (callback: () => void) => () => void;
         onFailed?: (callback: (failure: { name: string; error?: string }) => void) => () => void;
+      };
+      // The built-in browser (see browser.ts): absent in a version of the program without it.
+      browser?: {
+        call: (method: string, ...args: unknown[]) => Promise<unknown>;
+        zoomFactor: () => number;
+        onState: (callback: (state: unknown) => void) => () => void;
+        onAsk: (callback: (what: string, detail?: unknown) => void) => () => void;
       };
       bg?: {
         confirmLeave?: () => Promise<boolean>;

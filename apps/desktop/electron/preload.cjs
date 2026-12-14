@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld('desktop', {
   renameAccount: (id, name) => invoke('accounts:rename', id, name),
   forgetAccount: (id) => invoke('accounts:forget', id),
   newLoginWindow: () => invoke('login:window'),
+  setIdentity: (identity) => invoke('identity:set', identity),
   chooseProject: () => invoke('project:choose'),
   asOnDisk: (path) => invoke('project:spelling', path),
   foldersExist: (folders) => invoke('folders:exist', folders),
@@ -119,6 +120,23 @@ contextBridge.exposeInMainWorld('desktop', {
       const listener = (_event, failureInfo) => callback(failureInfo);
       ipcRenderer.on('mcp:failed', listener);
       return () => ipcRenderer.removeListener('mcp:failed', listener);
+    },
+  },
+  // The built-in browser (see browser.mjs): one request by name, its state as it changes, and what a page asks of
+  // the window's own controls (the address bar to take the focus, the find bar to open).
+  browser: {
+    call: (method, ...args) => invoke('browser:call', method, ...args),
+    // How much the window's page is zoomed: the place it keeps for a web page is told in the window's own pixels.
+    zoomFactor: () => webFrame.getZoomFactor(),
+    onState: (callback) => {
+      const listener = (_event, state) => callback(state);
+      ipcRenderer.on('browser:state', listener);
+      return () => ipcRenderer.removeListener('browser:state', listener);
+    },
+    onAsk: (callback) => {
+      const listener = (_event, what, detail) => callback(what, detail);
+      ipcRenderer.on('browser:ask', listener);
+      return () => ipcRenderer.removeListener('browser:ask', listener);
     },
   },
   bg: {

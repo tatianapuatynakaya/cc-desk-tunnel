@@ -17,8 +17,9 @@ export * from './bg.ts';
 export * from './tasks.ts';
 export * from './pictures.ts';
 export * from './hosts.ts';
+export * from './remote.ts';
 
-export const PROTOCOL_VERSION = 34;
+export const PROTOCOL_VERSION = 36;
 // The release each protocol version began with, from 0.2.4 on: a client newer than its service signs in with
 // the service's number to have it upgrade (see the README). A new number adds its line here.
 export const PROTOCOL_HISTORY: Readonly<Record<string, number>> = {
@@ -47,6 +48,8 @@ export const PROTOCOL_HISTORY: Readonly<Record<string, number>> = {
   '0.3.25': 32,
   '0.3.26': 33,
   '0.3.28': 34,
+  '0.3.29': 35,
+  '0.3.30': 36,
 };
 export const MAX_FRAME_BYTES = 256 * 1024;
 // The longest chat or terminal message in characters; keeps every control frame within MAX_FRAME_BYTES.
@@ -104,6 +107,10 @@ export const nativeAccountSchema = z.object({
   apiKeySource: z.string().optional(),
   tokenSource: z.string().optional(),
 });
+// The credentials the service can start Claude Code with: the subscription sign-in (claude.ai or a setup token,
+// which the CLI keeps), or an API key the service keeps, billed by usage.
+export const credentialUseSchema = z.enum(['subscription', 'api-key']);
+export type CredentialUse = z.infer<typeof credentialUseSchema>;
 export const accountStateSchema = z.object({
   loggedIn: z.boolean(),
   authMethod: z.string().optional(),
@@ -119,8 +126,16 @@ export const accountStateSchema = z.object({
     .nullable(),
   // Why the last sign-in failed, or what the official command last said.
   notice: wordsSchema.optional(),
+  // The fields above are the subscription sign-in. Which credential the CLIs started from now on use; absent is the
+  // subscription. A run or terminal already going keeps the one it started with.
+  use: credentialUseSchema.optional(),
+  // The API key the service keeps, by its last characters only.
+  apiKey: z.object({ hint: z.string() }).optional(),
 });
 export type AccountState = z.infer<typeof accountStateSchema>;
+// Whether the service has a credential to start Claude Code with.
+export const accountReady = (account: Pick<AccountState, 'loggedIn' | 'use'>) =>
+  account.loggedIn || account.use === 'api-key';
 const setupTokenResultSchema = z.object({
   token: z.string(),
   saved: z.boolean(),
@@ -313,6 +328,33 @@ export const terminalStatuses = new Set<RunStatus>(['completed', 'cancelled', 'f
 export type RunStatus = z.infer<typeof runStatusSchema>;
 
 const scenarioSchema = z.enum(['chat', 'tool', 'question', 'plan', 'error']);
+export const QUEUE_ITEM_LIMIT = 20;
+// Bounds the text in a session.queue snapshot to keep it within MAX_FRAME_BYTES, even were every character escaped to
+// six bytes in JSON.
+export const QUEUE_TEXT_LIMIT = 40_000;
+const messageText = z.string().trim().min(1).max(MESSAGE_LIMIT);
+const queueContent = {
+  text: messageText.optional(),
+  compact: z.literal(true).optional(),
+};
+const oneContent = (item: { text?: string; compact?: true }) =>
+  (item.text !== undefined) !== (item.compact !== undefined);
+const queueItemSchema = z
+  .object({ id, ...queueContent, scenario: scenarioSchema.optional() })
+  .strict()
+  .refine(oneContent);
+export type QueueItem = z.infer<typeof queueItemSchema>;
+export const queueSchema = z.object({
+  paused: z.boolean(),
+  items: z
+    .array(queueItemSchema)
+    .max(QUEUE_ITEM_LIMIT)
+    .refine(
+      (items) => items.reduce((sum, item) => sum + (item.text?.length ?? 0), 0) <= QUEUE_TEXT_LIMIT,
+    ),
+});
+export type MessageQueue = z.infer<typeof queueSchema>;
+
 const toolSchema = z.object({
   toolId: z.string().min(1),
   name: z.string().min(1),
@@ -561,10 +603,18 @@ export const sessionSchema = z.object({
   effort: effortSchema.nullable().default(null),
   // The user asked not to be told of the session: no window notifies of it, and no plugin hears of its runs.
   muted: z.boolean().optional(),
+  // How many messages wait in the session's queue, and whether it is paused: what a list of sessions shows of it.
+  // The service works it out from the queue; the messages themselves come in `session.queue`.
+  queued: z
+    .object({ count: z.number().int().positive().max(QUEUE_ITEM_LIMIT), paused: z.boolean() })
+    .optional(),
   // The directory on the service that Claude Code works in, under its native/ folder: the one of the session's
   // project, which all sessions of the project share. A fork keeps it from the session it was forked from.
   // Sessions from before projects had one leave it out and work in a directory named after themselves.
   nativeRoot: id.optional(),
+  // The project whose memory the session uses in place of that of the project it is in, as the user chose it: a
+  // project of a computer, by the computer's ID and the folder's path (see `projectSchema.memory`).
+  memory: z.object({ device: id, path: z.string().min(1).max(2048) }).optional(),
   // What the system prompt of the session's native runs says. It is kept word for word until a compaction,
   // which loses the prompt cache anyway: a move to another project or another computer is told to Claude
   // with the user's next message instead, and `told` is what it was last told that way.
@@ -615,6 +665,19 @@ export const projectSchema = z.object({
   // The directory on the service that Claude Code works in for it, under its native/ folder (see `nativeRoot`).
   root: id,
   createdAt: timestamp,
+  // The address of the folder's Git remote `origin` as its computer last reported it (see `normalizeRemote`).
+  remote: z.string().min(1).max(2048).optional(),
+  // The memory the project's sessions keep on the service when it is not Claude Code's own for the project: that of
+  // a group of projects, which those with the same remote share by themselves and others when the user links them.
+  // `manual`: the user linked the project, or took it out of a group; the same remote then no longer moves it.
+  // `overfull`: the group's index is longer than Claude Code reads at the start of a session.
+  memory: z
+    .object({
+      group: id,
+      manual: z.literal(true).optional(),
+      overfull: z.literal(true).optional(),
+    })
+    .optional(),
 });
 export type Project = z.infer<typeof projectSchema>;
 // Whether a folder of a computer is one of the projects.
@@ -664,13 +727,93 @@ export const serviceUpdateSchema = z.object({
   checkedAt: z.number().int().nonnegative().optional(),
 });
 export type ServiceUpdate = z.infer<typeof serviceUpdateSchema>;
+// Which Claude Code a kind of session starts: the one this release came with, or the custom one the user installed
+// beside it. Conversations go through the Agent SDK; terminals run the CLI's own interface (ccdt).
+export const claudeUseSchema = z.enum(['bundled', 'custom']);
+export type ClaudeUse = z.infer<typeof claudeUseSchema>;
+export const claudeUsesSchema = z.object({ chat: claudeUseSchema, terminal: claudeUseSchema });
+export type ClaudeUses = z.infer<typeof claudeUsesSchema>;
+// The Claude Code versions of the service. `available` is whether this installation can hold a custom version;
+// `latest` is the newest one published, once looked up; `installing` names the version in `target`, `failed` says
+// why in `detail`.
+export const claudeVersionsSchema = z.object({
+  available: z.boolean(),
+  bundled: versionSchema.optional(),
+  custom: versionSchema.optional(),
+  latest: versionSchema.optional(),
+  uses: claudeUsesSchema,
+  state: z.enum(['idle', 'checking', 'installing', 'failed']),
+  target: versionSchema.optional(),
+  detail: wordsSchema.optional(),
+});
+export type ClaudeVersions = z.infer<typeof claudeVersionsSchema>;
 const request = { requestId: id };
+
+// What tells this service from the user's others, where windows and terminals of several stand side by side: a
+// name, a colour of a fixed few, which each client draws in its own shades, and a mark of a letter or two or an
+// emoji. Kept by the service, so every computer, browser and ccdt shows the same.
+export const IDENTITY_COLORS = [
+  'violet',
+  'blue',
+  'cyan',
+  'green',
+  'lime',
+  'yellow',
+  'orange',
+  'red',
+  'pink',
+  'gray',
+] as const;
+export type IdentityColor = (typeof IDENTITY_COLORS)[number];
+export const serviceIdentitySchema = z
+  .object({
+    name: z
+      .string()
+      .regex(/^[^\u0000-\u001f\u007f-\u009f]*$/)
+      .trim()
+      .min(1)
+      .max(40),
+    color: z.enum(IDENTITY_COLORS),
+    mark: z
+      .string()
+      .regex(/^[^\s\u0000-\u001f\u007f-\u009f]*$/)
+      .min(1)
+      .max(16)
+      .refine((value) => Array.from(new Intl.Segmenter().segment(value)).length <= 2)
+      .optional(),
+  })
+  .strict();
+export type ServiceIdentity = z.infer<typeof serviceIdentitySchema>;
 // The request ID a frame carries, also one that is no valid command: what it asked is answered as failed by it.
 export const requestIdOf = (value: unknown) => z.object(request).safeParse(value).data?.requestId;
+export const MAX_MCP_SERVERS = 32;
+export const mcpServerNameSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/)
+  .refine((name) => !name.includes('__'), 'MCP server name cannot contain consecutive underscores');
+// Each registration identifies a local hub route. An empty list replaces the batch, or withdraws only the
+// connection's matching registration when an ID is supplied.
+export const sessionMcpSchema = z
+  .object({
+    type: z.literal('session.mcp'),
+    ...request,
+    sessionId: id,
+    registrationId: id.optional(),
+    servers: z
+      .array(mcpServerNameSchema)
+      .max(MAX_MCP_SERVERS)
+      .refine((names) => new Set(names).size === names.length, 'Duplicate MCP server names'),
+  })
+  .strict()
+  .refine(({ registrationId, servers }) => registrationId || servers.length === 0, {
+    path: ['registrationId'],
+    message: 'MCP registration ID is required',
+  });
 export const commandSchema = z.discriminatedUnion('type', [
   ...webCommandSchemas,
   ...pluginCommandSchemas,
   ...bgCommandSchemas,
+  sessionMcpSchema,
   z
     .object({
       type: z.literal('server.session.create'),
@@ -726,12 +869,36 @@ export const commandSchema = z.discriminatedUnion('type', [
     .strict(),
   z.object({ type: z.literal('account.cancel'), ...request }).strict(),
   z.object({ type: z.literal('account.logout'), ...request }).strict(),
+  // Saves an API key and uses it from then on, keeping the subscription sign-in; `.remove` forgets it, and the
+  // subscription is used again. `account.use` chooses between the credentials kept, signed out of none.
+  z
+    .object({
+      type: z.literal('account.apiKey'),
+      ...request,
+      key: z
+        .string()
+        .trim()
+        .min(1)
+        .max(1024)
+        .regex(/^[\x21-\x7e]+$/),
+    })
+    .strict(),
+  z.object({ type: z.literal('account.apiKey.remove'), ...request }).strict(),
+  z.object({ type: z.literal('account.use'), ...request, use: credentialUseSchema }).strict(),
   z.object({ type: z.literal('settings.get'), ...request }).strict(),
   z
     .object({
       type: z.literal('settings.update'),
       ...request,
       values: nativeSettingsSchema.partial().strict(),
+    })
+    .strict(),
+  // Sets the service's identity, or with null takes it away.
+  z
+    .object({
+      type: z.literal('identity.update'),
+      ...request,
+      identity: serviceIdentitySchema.nullable(),
     })
     .strict(),
   z.object({ type: z.literal('compaction.get'), ...request }).strict(),
@@ -761,6 +928,30 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('usage.summary'), ...request, deviceId: id.optional() }).strict(),
   z.object({ type: z.literal('session.stats'), ...request, sessionId: id }).strict(),
   z.object({ type: z.literal('service.update.check'), ...request }).strict(),
+  // With `check`, the newest published version is looked up as well.
+  z
+    .object({
+      type: z.literal('claude.versions.get'),
+      ...request,
+      check: z.literal(true).optional(),
+    })
+    .strict(),
+  // Installs a version as the custom one, in place of the custom one there is; sessions running take no notice.
+  z
+    .object({
+      type: z.literal('claude.versions.install'),
+      ...request,
+      version: z.union([versionSchema, z.literal('latest')]),
+    })
+    .strict(),
+  z.object({ type: z.literal('claude.versions.remove'), ...request }).strict(),
+  z
+    .object({
+      type: z.literal('claude.versions.use'),
+      ...request,
+      uses: claudeUsesSchema.partial().strict(),
+    })
+    .strict(),
   z
     .object({
       type: z.literal('service.update.install'),
@@ -850,6 +1041,37 @@ export const commandSchema = z.discriminatedUnion('type', [
       ...request,
       deviceId: id.optional(),
       path: z.string().trim().min(1).max(2048),
+    })
+    .strict(),
+  // Has a project share the memory of another, of any of the user's computers, connected or not.
+  z
+    .object({
+      type: z.literal('project.memory.link'),
+      ...request,
+      deviceId: id.optional(),
+      path: z.string().trim().min(1).max(2048),
+      to: z.object({ deviceId: id, path: z.string().trim().min(1).max(2048) }).strict(),
+    })
+    .strict(),
+  // Gives a project that shares its memory one of its own again, a copy of the one it shared.
+  z
+    .object({
+      type: z.literal('project.memory.unlink'),
+      ...request,
+      deviceId: id.optional(),
+      path: z.string().trim().min(1).max(2048),
+    })
+    .strict(),
+  // Has a session use the memory of a project other than its own, or with null its own project's again.
+  z
+    .object({
+      type: z.literal('session.memory'),
+      ...request,
+      sessionId: id,
+      project: z
+        .object({ deviceId: id, path: z.string().trim().min(1).max(2048) })
+        .strict()
+        .nullable(),
     })
     .strict(),
   // An empty name gives the project back the folder's own.
@@ -945,10 +1167,40 @@ export const commandSchema = z.discriminatedUnion('type', [
       type: z.literal('message.send'),
       ...request,
       sessionId: id,
-      text: z.string().trim().min(1).max(MESSAGE_LIMIT),
+      text: messageText,
       scenario: scenarioSchema.default('chat'),
     })
     .strict(),
+  z
+    .object({
+      type: z.literal('queue.add'),
+      ...request,
+      sessionId: id,
+      itemId: id,
+      ...queueContent,
+      scenario: scenarioSchema.default('chat'),
+    })
+    .strict()
+    .refine(oneContent),
+  z
+    .object({
+      type: z.literal('queue.remove'),
+      ...request,
+      sessionId: id,
+      itemId: id,
+    })
+    .strict(),
+  z
+    .object({
+      type: z.literal('queue.move'),
+      ...request,
+      sessionId: id,
+      itemId: id,
+      index: z.number().int().nonnegative(),
+    })
+    .strict(),
+  z.object({ type: z.literal('queue.send'), ...request, sessionId: id, itemId: id }).strict(),
+  z.object({ type: z.literal('queue.resume'), ...request, sessionId: id }).strict(),
   z.object({ type: z.literal('run.cancel'), ...request, sessionId: id, runId: id }).strict(),
   // Takes up a session whose last turn was stopped or cut off, without the user writing a message.
   z.object({ type: z.literal('run.continue'), ...request, sessionId: id }).strict(),
@@ -1048,12 +1300,33 @@ export const authSchema = z
 // The system is not the page's to say: the desktop's main process writes it into the frame on its way out.
 // `forwardConsent`: the connection puts the forwards Claude requests to its user (`forward.request`), as the desktop
 // client does; the desktop's main process writes it as it does the system.
+// `desktop`: the connection is the desktop client's. Its execution channel carries the computer's commands while it
+// is there, whatever ccdt of the same computer connects later: some of the computer's MCP servers (the built-in
+// browser) are served by the desktop process alone. Written by the desktop's main process too.
 export const deviceIdentitySchema = z
   .object({
     type: z.literal('device'),
     id,
     platform: devicePlatformSchema.optional(),
     forwardConsent: z.literal(true).optional(),
+    desktop: z.literal(true).optional(),
+  })
+  .strict();
+// The Git remotes of this computer's projects, where they are not what the service has (`Project.remote`): sent by the
+// client's connection once it knows the projects, null for a folder without one.
+export const projectRemotesSchema = z
+  .object({
+    type: z.literal('project.remotes'),
+    remotes: z
+      .array(
+        z
+          .object({
+            path: z.string().trim().min(1).max(2048),
+            remote: z.string().min(1).max(2048).nullable(),
+          })
+          .strict(),
+      )
+      .max(500),
   })
   .strict();
 // The client is closing the connection on purpose. Without it a connection that ends is taken for a fault on
@@ -1098,12 +1371,7 @@ export type ForwardRequest = z.infer<typeof forwardRequestSchema>;
 
 // Local MCP servers on a computer, reached through the built-in `TUNNEL_TARGETS.mcp` stream rather than user port
 // forwards. Only wire-safe summaries leave the computer (no commands, URLs, headers, or env values).
-export const MAX_MCP_SERVERS = 32;
 export const MAX_MCP_ERROR_LENGTH = 300;
-export const mcpServerNameSchema = z
-  .string()
-  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/)
-  .refine((name) => !name.includes('__'), 'MCP server name cannot contain consecutive underscores');
 // Server-computed Claude Code MCP server name (`<deviceKey>-<name>`, truncated to <= 60 chars with a
 // stable hash suffix on the server). Sent downward in `devices[].mcps`; never accepted on `mcp.offer`.
 export const ccMcpNameSchema = z
@@ -1214,6 +1482,8 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
       .optional(),
     // The plan quota the service holds; every change to it follows as `quota`.
     quota: accountQuotaSchema.optional(),
+    // What the user named the service by, if anything; every change to it follows as `identity.state`.
+    identity: serviceIdentitySchema.optional(),
   }),
   z.object({
     type: z.literal('response'),
@@ -1225,6 +1495,7 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
     message: z.string().optional(),
     phrase: phraseSchema.optional(),
   }),
+  z.object({ type: z.literal('session.queue'), sessionId: id, queue: queueSchema }),
   z.object({ type: z.literal('session.snapshot'), ...historyPageSchema.shape }),
   z.object({ type: z.literal('session.updated'), session: sessionSchema }),
   // What the service alone sees of a session that the user is to be told of: the Claude of a `ccdt` terminal has said
@@ -1247,9 +1518,21 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('settings.state'), requestId: id, values: nativeSettingsSchema }),
   // Sent to every connection when it changes; the one that asked finds its request ID.
   z.object({
+    type: z.literal('identity.state'),
+    requestId: id.optional(),
+    identity: serviceIdentitySchema.nullable(),
+  }),
+  // Sent to every connection when it changes; the one that asked finds its request ID.
+  z.object({
     type: z.literal('compaction.state'),
     requestId: id.optional(),
     values: idleCompactionSchema,
+  }),
+  // Sent to every connection when it changes, an installation's progress too; the one that asked finds its request ID.
+  z.object({
+    type: z.literal('claude.versions'),
+    requestId: id.optional(),
+    ...claudeVersionsSchema.shape,
   }),
   z.object({
     type: z.literal('instructions.state'),

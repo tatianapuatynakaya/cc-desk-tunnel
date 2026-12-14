@@ -16,6 +16,7 @@ import {
 import { parseTarget } from './forward-rules.mjs';
 import { saveMcpClaudeNames } from './mcp-config.mjs';
 import { acquireMcpHub } from './mcp-hub.mjs';
+import { remoteFrames, remotesToReport } from './project-remotes.mjs';
 
 // The user's forwards and local MCP configuration/hub as this computer keeps them, for the main process:
 // in a package the ESM modules are this bundle, so it reaches them through here (see stageDesktop in
@@ -36,6 +37,7 @@ import { say } from './words.mjs';
 // Loaded by the main process from here, so that the package's bundle of this module holds it.
 export { probeService, upgradeService } from './service-upgrade.mjs';
 export { createFiles, gitChanges } from './files.mjs';
+export { createBrowser } from './browser.mjs';
 export { failureText, followLanguage, say, t } from './words.mjs';
 
 // The SSH service of a connection. The two are started and closed alike and give the same credentials; what
@@ -277,6 +279,15 @@ export async function openProxyBridge(
     let offerReceived = false;
     const target = `${address.hostname}:${address.port || 443}`;
     const began = Date.now();
+    // This computer's projects whose Git remote this connection looked at (see project-remotes.mjs).
+    const remotesChecked = new Set();
+    function reportRemotes(projects) {
+      if (!ownDeviceId) return;
+      void remotesToReport(projects, ownDeviceId, remotesChecked).then((remotes) => {
+        if (closed || remote.readyState !== WebSocket.OPEN) return;
+        for (const frame of remoteFrames(remotes)) remote.send(JSON.stringify(frame));
+      });
+    }
     log(`Connecting to ${target}.`);
     // The service asks for a sign of life every 15 seconds and gives up after two without an answer. A path
     // that stops delivering without closing would leave this side waiting for good: the page shows a run that
@@ -379,7 +390,8 @@ export async function openProxyBridge(
           message.type?.startsWith('tunnel.') ||
           message.type?.startsWith('mcp.') ||
           message.type === 'bg.offer' ||
-          message.type === 'bg.answer'
+          message.type === 'bg.answer' ||
+          message.type === 'project.remotes'
         )
           throw new Error('Renderer tunnel message');
         if (message.type === 'leave') {
@@ -392,13 +404,15 @@ export async function openProxyBridge(
           token = String(message.token);
         }
         // The system this computer runs is said here, not by the page. Windows is what none means.
-        // So is whether it puts the forwards Claude requests to its user: the desktop client's window does.
+        // So is whether it puts the forwards Claude requests to its user, and whether it is the desktop client.
         if (message.type === 'device') {
           if (typeof message.id === 'string' && message.id) ownDeviceId = message.id;
           delete message.platform;
           delete message.forwardConsent;
+          delete message.desktop;
           if (process.platform !== 'win32') message.platform = process.platform;
           if (binaries.forwardConsent) message.forwardConsent = true;
+          if (binaries.desktop) message.desktop = true;
         }
         if (verified && remote.readyState === WebSocket.OPEN) remote.send(JSON.stringify(message));
         else queue.push(JSON.stringify(message));
@@ -417,6 +431,7 @@ export async function openProxyBridge(
       }
       if (message.type === 'web.settings.state')
         webUrl = message.values.enabled ? (message.values.url ?? null) : null;
+      if (message.type === 'ready' || message.type === 'projects') reportRemotes(message.projects);
       if (message.type === 'devices' && ownDeviceId) {
         const self = message.devices.find((item) => item.id === ownDeviceId);
         const mcpBase = binaries.mcp?.base ?? mcpHub?.base;
@@ -525,12 +540,10 @@ export async function openProxyBridge(
               message,
               (authority) => {
                 if (authority === TUNNEL_TARGETS.ssh) return { host: '127.0.0.1', port: ssh.port };
-                // Built-in MCP target is independent of user port-forwarding rules and its on/off toggle.
-                if (authority === TUNNEL_TARGETS.mcp) {
-                  return mcpHub?.hasEnabled(address.href)
-                    ? { accept: (stream) => mcpHub.accept(stream, { service: address.href }) }
-                    : undefined;
-                }
+                // The built-in MCP target bypasses user forwards. The shared hub can serve session
+                // registrations from other processes even with an empty device offer, and checks each route.
+                if (authority === TUNNEL_TARGETS.mcp && mcpHub)
+                  return { accept: (stream) => mcpHub.accept(stream, { service: address.href }) };
                 return reachable.get(authority);
               },
               dialChannel,

@@ -1,5 +1,6 @@
 import {
   lazy,
+  PureComponent,
   Suspense,
   useContext,
   useEffect,
@@ -11,6 +12,7 @@ import {
 } from 'react';
 import {
   ArrowDown,
+  ArrowUp,
   ArrowUpToLine,
   Bot,
   Brain,
@@ -77,11 +79,23 @@ import { pictureUrl, toolPictures } from './pictures.ts';
 import { Picture, PictureDialog } from './Picture.tsx';
 
 const RichText = lazy(() => import('./RichText.tsx'));
-const Rich = ({ text }: { text: string }) => (
-  <Suspense fallback={<p>{text}</p>}>
-    <RichText text={text} />
-  </Suspense>
-);
+// An earlier page can bring a reply that Markdown or one of its renderers cannot
+// display. Keep that message readable without unmounting the conversation and draft.
+class Rich extends PureComponent<{ text: string }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    const { text } = this.props;
+    if (this.state.failed) return <p className="plain-reply">{text}</p>;
+    return (
+      <Suspense fallback={<p>{text}</p>}>
+        <RichText text={text} />
+      </Suspense>
+    );
+  }
+}
 
 type Tool = Extract<TranscriptItem, { kind: 'tool' }>;
 // The service's time limit on a removal's approval (apps/server/src/approval-countdown.ts).
@@ -672,7 +686,7 @@ function Message({
         data-search-content={user ? 'user' : 'assistant'}
         data-copy-text={item.text}
       >
-        {user ? <Question text={item.text} /> : <Rich text={item.text} />}
+        {user ? <Question text={item.text} /> : <Rich key={item.id} text={item.text} />}
       </div>
       {user && (
         <div className="message-footer">
@@ -681,8 +695,8 @@ function Message({
               {t('session:message.terminal')}
             </span>
           )}
-          {item.delivery && (
-            <span className={`message-delivery${item.delivery === 'received' ? '' : ' unsettled'}`}>
+          {(item.delivery === 'not_sent' || item.delivery === 'unconfirmed') && (
+            <span className="message-delivery unsettled">
               {t(`session:delivery.${item.delivery}`)}
             </span>
           )}
@@ -713,6 +727,63 @@ function Message({
         </div>
       )}
     </article>
+  );
+}
+
+// Messages sent while Claude works, waiting for its next step to take them: below the conversation, lighter, as
+// Claude Code shows the ones it queued, until Claude has them and they take their place in it.
+function PendingMessages({
+  messages,
+  now,
+  takeBack,
+}: {
+  messages: { id: string; text: string }[];
+  now?: { sent: boolean; run: () => void };
+  takeBack?: () => void;
+}) {
+  const t = useT();
+  // What the lighter colour means is said on hover, as are the buttons.
+  return (
+    <div className="pending-messages">
+      {messages.map((message) => (
+        <article
+          key={message.id}
+          className="message user joined pending"
+          title={t('session:pending.state')}
+        >
+          <div className="message-content" data-search-content="user" data-copy-text={message.text}>
+            <Question text={message.text} />
+          </div>
+        </article>
+      ))}
+      {(now || takeBack) && (
+        <div className="message-footer pending-footer">
+          {now && (
+            <button
+              type="button"
+              className="message-action"
+              aria-label={t('session:pending.now')}
+              title={t('session:pending.nowHint')}
+              disabled={now.sent}
+              onClick={now.run}
+            >
+              <ArrowUp />
+            </button>
+          )}
+          {takeBack && (
+            <button
+              type="button"
+              className="message-action"
+              aria-label={t('session:pending.edit')}
+              title={t('session:pending.editHint')}
+              onClick={takeBack}
+            >
+              <Pencil />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -934,6 +1005,8 @@ export default function Conversation({
   stop,
   continueHere,
   edit,
+  pending = [],
+  takeBack,
   findRequest,
   here,
   hosts,
@@ -946,6 +1019,9 @@ export default function Conversation({
   // This window can open the files of the session's project: a desktop on the computer they are on.
   here: boolean;
   events: SessionEvent[];
+  // Sent while Claude works and not taken yet (see `pendingMessages`), and taking them back into the input box.
+  pending?: { id: string; text: string }[];
+  takeBack?: () => void;
   history: HistoryState | undefined;
   connected: boolean;
   native: boolean;
@@ -961,7 +1037,7 @@ export default function Conversation({
   // Ends one background task of the run, or the run with all of them.
   stopTask: (taskId: string) => void;
   // Sends the foreground task a call waits on to the background.
-  backgroundTask: (toolId: string) => void;
+  backgroundTask: (...toolIds: string[]) => void;
   stop: () => void;
   // Closes the terminal that holds the session, wherever it is open, for the session to go on here.
   continueHere: () => void;
@@ -991,7 +1067,8 @@ export default function Conversation({
   ) => void;
 }) {
   const t = useT();
-  const turns = useMemo(() => conversation(events, t), [events, t]);
+  const hidden = useMemo(() => new Set(pending.map((message) => message.id)), [pending]);
+  const turns = useMemo(() => conversation(events, t, hidden), [events, t, hidden]);
   const shownSession = useRef(session?.id);
   shownSession.current = session?.id;
   // A compaction under way counts its time in its own line, as a tool does.
@@ -1113,6 +1190,12 @@ export default function Conversation({
       5000,
     );
   };
+  const foreground = (tool: Tool) =>
+    connected && ownsRun && session?.activeRun?.id === tool.runId && !!tool.taskId && !tool.endedAt;
+  const backgroundTools = (tools: Tool[]) => {
+    for (const tool of tools) sendTask(tool.id);
+    backgroundTask(...tools.map((tool) => tool.id));
+  };
   const live: Live = {
     now,
     busy,
@@ -1143,11 +1226,7 @@ export default function Conversation({
     },
     edit: edit && !running ? (item) => edit(item.id, item.text, item.delivery) : undefined,
     taskControl: (tool) =>
-      connected &&
-      ownsRun &&
-      session?.activeRun?.id === tool.runId &&
-      tool.taskId &&
-      !tool.endedAt &&
+      foreground(tool) &&
       // A command over in a moment is not worth buttons that would flash.
       now - Date.parse(tool.at) >= 3000
         ? taskSent.has(tool.id)
@@ -1158,10 +1237,7 @@ export default function Conversation({
       sendTask(tool.id);
       stopTask(tool.taskId!);
     },
-    backgroundTool: (tool) => {
-      sendTask(tool.id);
-      backgroundTask(tool.id);
-    },
+    backgroundTool: (tool) => backgroundTools([tool]),
     // The service's clock, which set the deadline; never more than the time limit, should the clocks disagree.
     countdown: (tool) =>
       tool.deadline
@@ -1169,6 +1245,20 @@ export default function Conversation({
         : undefined,
     hold: (tool) => holdApproval(tool.runId, tool.approvalId!),
   };
+  // A parallel command left in the foreground would still block the next model request.
+  // Target only the tasks shown for this turn, even if the request arrives after it ends.
+  const waitedOn = pending.length
+    ? steps
+        .flatMap((step) => (step.kind === 'work' ? step.items : step.kind === 'tool' ? [step] : []))
+        .filter((item): item is Tool => item.kind === 'tool' && foreground(item))
+    : [];
+  const ready = waitedOn.filter((tool) => !taskSent.has(tool.id));
+  const sendNow = waitedOn.length
+    ? {
+        sent: !ready.length,
+        run: () => backgroundTools(ready),
+      }
+    : undefined;
   const scroll = useRef<HTMLDivElement>(null);
   const pullStart = useRef<{ x: number; y: number } | null>(null);
   // A long press by finger keeps the system's own selection and copy: with our menu open its handles could not
@@ -1552,6 +1642,9 @@ export default function Conversation({
                 />
               ))}
             </LinkPlace.Provider>
+            {pending.length > 0 && (
+              <PendingMessages messages={pending} now={sendNow} takeBack={takeBack} />
+            )}
             {session.activeRun && background && (
               <div className="background-tasks">
                 <div className="run-indicator" role="status">

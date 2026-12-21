@@ -4,6 +4,7 @@ import { resolve, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  clipboardDenied,
   connectionArgs,
   signInWindow,
   connectionDirectory,
@@ -209,8 +210,7 @@ test('find covers the loaded part of a long session and follows it as earlier pa
   await expect(page.getByText('早期唯一词', { exact: true })).toBeVisible();
 });
 
-test('Electron copies text and supplies the native editing context menu', async () => {
-  test.skip(process.platform !== 'win32');
+async function startDesktop() {
   mkdirSync(resolve('.local/conversation-tools-test'), { recursive: true });
   const profile = mkdtempSync(resolve('.local/conversation-tools-test/profile-'));
   const env = Object.fromEntries(
@@ -223,13 +223,22 @@ test('Electron copies text and supplies the native editing context menu', async 
     args: [resolve('apps/desktop'), '--smoke-test', '--lang=zh-CN', ...connectionArgs(profile)],
     env,
   });
+  return { application, profile };
+}
+
+test('Electron copies and pastes through the Windows clipboard', async () => {
+  test.skip(process.platform !== 'win32');
+  test.skip(clipboardDenied(), 'Windows denied clipboard access (OpenClipboard error 5)');
+  const { application } = await startDesktop();
   const previous = await application.evaluate(({ clipboard }) => clipboard.readText());
   try {
     const page = await application.firstWindow();
     await page.evaluate(() => window.desktop!.copyText('复制粘贴测试'));
-    expect(await application.evaluate(({ clipboard }) => clipboard.readText())).toBe(
-      '复制粘贴测试',
-    );
+    // Windows may have the clipboard busy for a moment. Read again, without
+    // repeating the write we are testing.
+    await expect
+      .poll(() => application.evaluate(({ clipboard }) => clipboard.readText()))
+      .toBe('复制粘贴测试');
     const input = page.getByLabel('服务地址', { exact: true });
     await input.fill('');
     await input.focus();
@@ -237,6 +246,33 @@ test('Electron copies text and supplies the native editing context menu', async 
       BrowserWindow.getAllWindows()[0].webContents.paste(),
     );
     await expect(input).toHaveValue('复制粘贴测试');
+  } finally {
+    await application.evaluate(async ({ clipboard }, text) => {
+      if ((await clipboard.readText()) === '复制粘贴测试') await clipboard.writeText(text);
+    }, previous);
+    await application.close();
+  }
+});
+
+test('Electron forwards copy requests, supplies the editing menu and saves images only after login', async () => {
+  test.skip(process.platform !== 'win32');
+  const { application, profile } = await startDesktop();
+  try {
+    const page = await application.firstWindow();
+    const copied = await application.evaluateHandle(({ clipboard }) => {
+      const calls: string[] = [];
+      clipboard.writeText = async (text) => {
+        if (calls.length) throw new Error('Clipboard unavailable');
+        calls.push(text);
+      };
+      return calls;
+    });
+    await page.evaluate(() => window.desktop!.copyText('复制粘贴测试'));
+    expect(await copied.jsonValue()).toEqual(['复制粘贴测试']);
+    // A rejected native write must reach the copy button, not flash a false success.
+    await expect(page.evaluate(() => window.desktop!.copyText('再试一次'))).rejects.toThrow(
+      /Clipboard unavailable/,
+    );
     const roles = await application.evaluate(({ BrowserWindow, Menu }) => {
       const build = Menu.buildFromTemplate;
       let items: unknown[] = [];
@@ -285,7 +321,6 @@ test('Electron copies text and supplies the native editing context menu', async 
       signedIn.evaluate(() => window.desktop!.saveImage('text/plain', new Uint8Array([1]))),
     ).rejects.toThrow(/图片/);
   } finally {
-    await application.evaluate(({ clipboard }, text) => clipboard.writeText(text), previous);
     await application.close();
   }
 });

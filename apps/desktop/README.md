@@ -85,7 +85,7 @@ Electron 选择“远程代理”，输入可信 WSS 地址、代理 token；自
 | `src/QuestionCard.tsx`、`PlanCard.tsx`、`ComposerControls.tsx`、`PermissionMenu.tsx`、`modes.ts`、`AccountPanel.tsx`、`UsagePanel.tsx`、`CcdtDialog.tsx` | Claude 提问的作答卡片、Claude 计划的阅读与批准卡片、模型 / effort / 上下文、审批模式菜单与模式名称、账号页、调用日志、在 ccdt 中打开时的安装提示 |
 | `src/drafts.ts`、`prefs.ts`、`schedules.ts`、`SchedulePanel.tsx` | 只属于这台电脑的数据：未发送的草稿；置顶与折叠、通知开关与快捷键；定时任务的格式、到点判断与面板 |
 | `src/notifications.ts`、`NoticeBell.tsx`、`exportSession.ts` | 从会话运行状态的变化得出通知，及其列表；把会话导出为 Markdown |
-| `src/FilePanel.tsx`、`files.ts`、`file-panel.css` | 右侧文件面板：本机、服务端与在线设备的目录树（react-arborist）、查看区、整页时的列表，菜单与拖放，传输列表；窄栏时预览代替目录树，宽时并排；服务端以编号命名的工作目录（`native/<编号>`、CLI 的 `…-native-<编号>`）旁标出它属于哪个项目或会话（`nativeLabels`） |
+| `src/FilePanel.tsx`、`files.ts`、`file-panel.css` | 右侧文件面板：本机、服务端与在线设备的目录树（react-arborist）、查看区、整页时的列表，菜单与拖放，传输列表；窄栏时预览代替目录树，宽时并排；服务端以编号命名的工作目录（`native/<编号>`、CLI 的 `…-native-<编号>`）旁标出它属于哪个项目或会话（`nativeLabels`）；路径栏可切换成输入框（`pathFromTyped` / `typedPath`）；Windows 电脑的盘根之上是列出各盘的“此电脑”（本机 `\`，经 SFTP 为 `/`，`isDrives`） |
 | `src/FileTabs.tsx`、`FileHeader.tsx`、`FileViewerBody.tsx`、`useFileTabs.ts`、`fileViewer.ts`、`CodeViewer.tsx`、`fileIcons.tsx` | 文件面板查看区：多标签（预览标签与固定标签）、面包屑、CodeMirror 只读查看器（行号、语法高亮、折叠、查找、行区间高亮、跟随尾部输出） |
 | `src/links.ts`、`linkActions.ts`、`pathCode.ts` | 回复里的文件路径与网址：识别本机、其他电脑（`device-<名字>:`）和服务端（`server:`）的路径，点击在文件面板打开，悬停卡片与右键菜单 |
 | `src/BgTasksPane.tsx`、`bgTasks.ts` | 右侧面板的“后台任务”视图与辅助函数：按电脑分组显示后台服务状态、退出码与时长，复用 `CodeViewer` 查看并自动跟随尾部输出，停止、手动重启与移除已结束记录；浏览器与手机复用同一视图（仅查看与停止） |
@@ -102,7 +102,7 @@ Electron 选择“远程代理”，输入可信 WSS 地址、代理 token；自
 | `electron/project-remotes.mjs` | 每条连接把这台电脑上各项目的远端地址（规范化后，不含用户名和密码）与服务端所记不同的报给服务端（`project.remotes`），桌面客户端和 `ccdt` 共用；服务端据此让同一仓库的项目共用一份记忆 |
 | `electron/client-log.cjs` | 连接日志：每次连接的建立、断开与原因，写在用户配置目录的 `logs/` 下，不含凭据和内容 |
 | `electron/proxy-bridge.mjs`、`windows-ssh.mjs`、`tunnel-carrier.mjs` | 主进程连接桥：校验服务证书后转发 WSS；启动本机 sshd；另开一条到同一地址的承载连接，其上每个 HTTP/2 CONNECT 流接到本机 sshd |
-| `electron/files.mjs` | 文件面板的主进程部分：本机文件与 SFTP 同一套操作（列目录、读、建、改名、删除），ssh2 客户端经 `files.attach` 连接取得服务端与其他设备的 SFTP；传输（并行分块、同名时替换 / 跳过 / 续传、取消保留已写部分、两台远端之间经临时文件）；项目的 git 改动 |
+| `electron/files.mjs` | 文件面板的主进程部分：本机文件与 SFTP 同一套操作（列目录、读、建、改名、删除；本机 Windows 列 `\` 时并发询问各盘根，答就绪的列出，久不回答的照样列出），ssh2 客户端经 `files.attach` 连接取得服务端与其他设备的 SFTP；传输（并行分块、同名时替换 / 跳过 / 续传、取消保留已写部分、两台远端之间经临时文件）；项目的 git 改动 |
 | `electron/system-proxy.mjs` | 读出系统代理中的 HTTP 代理，并经它建立到服务端的 TCP 连接 |
 | `electron/prepare-ssh.ps1`、`component-host.ps1`、`job-object.ps1` | 生成临时 SSH 配置；用共用的 Job Object 定义托管 sshd |
 | `electron/bg-manager.mjs`、`bg-host.ps1` | 电脑端持有的后台服务：日志与轮转、Windows 独立 Job 宿主、POSIX 进程组与崩溃孤儿身份校验 |
@@ -155,7 +155,9 @@ Electron 选择“远程代理”，输入可信 WSS 地址、代理 token；自
 - Markdown 使用 `react-markdown` + GFM，不启用原始 HTML，CSP 限制脚本来源并禁止框架/外部图片。SVG、附件和 Electron 外链打开未实现，不以“富文本”冒充全部需求已完成。
 - Markdown 与终端分别按需加载；当前主页面构建约 456 kB（gzip 141 kB），不为压警告提高大包阈值。
 
-`npm run test:ui` 先构建页面，再运行 Playwright 桌面、390px 窄屏、重连和 Windows Electron 测试；后者使用不可见测试窗口，检查实际隔离配置与关闭后取消。默认需要 Playwright Chromium；本机已有 Chrome 时可在 PowerShell 7 设置 `$env:PLAYWRIGHT_CHANNEL='chrome'` 复用。截图放 `.local/screenshots/`，测试数据与 token 独立放 `.local/ui-test/`，均不提交。
+日常改动先按[开发约定](../../docs/development.md#日常选测)选择相关测试。比如 `npm run test:focus -- files` 验证文件面板，`npm run test:ui -- file-panel.spec.ts` 只跑该界面文件。无参数的 `npm run test:ui` 构建页面并跑完整套 Playwright。桌面和内置浏览器分别使用独立的模拟服务与数据库，另有一组页面自行模拟服务响应。三组并行，组内串行。长会话计时和系统剪贴板所在的测试文件最后单独跑。指定 Playwright 参数时默认单进程，不附带运行其他分组。Windows Electron 的测试窗口显示在屏幕外，不抢焦点。
+
+默认需要 Playwright Chromium。本机已有 Chrome 时可在 PowerShell 7 设置 `$env:PLAYWRIGHT_CHANNEL='chrome'` 复用。截图放 `.local/screenshots/`，测试数据与 token 独立放 `.local/ui-test/`，均不提交。
 
 显式启用真实测试：设置 `NATIVE_TEST_CONFIG` 指向私有 `{url,token,fingerprint?}` 连接配置，运行 `npm run test:ui`。真实测试会消耗账号额度并操作 `.local/` 下的夹具，不在离线测试中默认启用。总体边界见[架构](../../docs/architecture.md)。
 

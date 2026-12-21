@@ -288,11 +288,11 @@
       "words": "project folder fork edit and resend pin rename export remove plain session recent",
       "blocks": {
         "list1": [
-          "**Projects**: click + next to “Projects” in the left column to add one; you can rename it. Starting a session in `ccdt` also adds its folder as a project.",
+          "**Projects**: click + next to “Projects” in the left column to add one; you can rename it. Starting a session in `ccdt` also adds its folder as a project. Drag a project by its row to put it before or after another, or choose Move up or Move down in its right-click menu (or ⋯); pinned projects come first among this computer’s on the others too.",
           "**Plain sessions**: “New session” gives you one. It belongs to no project and is listed under “Recent”. Its working folder is under “Documents\\CC Desk Tunnel” unless you change it in [General](settings:general)."
         ],
         "list2": [
-          "**The same projects everywhere**: the server keeps the list of projects, so every computer, browser and `ccdt` sees the same one, offline computers’ projects included; a new name shows everywhere.",
+          "**The same projects everywhere**: the server keeps the list of projects, so every computer, browser and `ccdt` sees the same one, offline computers’ projects included; a new name or order shows everywhere.",
           "**Removing a project** only takes it off the list. The folder, its sessions and the project’s memory stay; its sessions become plain sessions. Add the same folder again and they’re all back."
         ],
         "list3": [
@@ -331,7 +331,7 @@
         },
         "queue": "Queue messages",
         "queueActions": ["Open Appearance settings", "Open Shortcuts settings"],
-        "queueUsage": "A message sent while Claude works joins the turn under way; a queued one waits until that turn is done and starts a turn of its own. While Claude works, press [[queueSend]] or hold the send button to queue a message (Appearance in Settings can make Enter queue instead). You can queue compaction too. Queued messages show above the message box, one line each: rest the mouse on one, or tap it on a phone, to see it whole. Drag a handle to reorder, or send, edit or delete an item. A stop, an error or a restart of the service pauses the queue: click “Continue” above it to go on; the session list marks it too. While background tasks are still running, the queue says so. For a session open in a `ccdt` terminal, queued messages wait until the terminal closes, then pause until you click “Continue”.",
+        "queueUsage": "A message sent while Claude works takes effect at its next step; a queued one waits until that turn is done and starts a turn of its own. While Claude works, press [[queueSend]] or hold the send button to queue a message (Appearance in Settings can make Enter queue instead). You can queue compaction too. Queued messages show above the message box, one line each: rest the mouse on one, or tap it on a phone, to see it whole. Drag a handle to reorder, or send, edit or delete an item. A stop, an error or a restart of the service pauses the queue: click “Continue” above it to go on; the session list marks it too. While background tasks are still running, the queue says so. For a session open in a `ccdt` terminal, queued messages wait until the terminal closes, then pause until you click “Continue”.",
         "tasks": "Task list",
         "p2": "For longer work Claude lists the steps first and ticks them off as it goes. While some are left, the list shows above the message box; click its title to fold it. `ccdt status` and ACP editors show the progress too. Newer models don’t keep a list on their own, so this server turns it on for them; turn off “Task list” in the CLI settings if you don’t want it.",
         "prompts1": {
@@ -404,7 +404,7 @@
           },
           {
             "title": "Read, search and move files",
-            "text": "Click a file to open a preview tab, or double-click to keep it open; code gets syntax highlighting, folding, in-file search ([[find]]) and “Open ▾” for your editors. Copying and pasting between places moves files between computers."
+            "text": "Click to select, double-click to open, Ctrl and Shift to select more; on a wide panel the “Preview pane” shows what is selected. Code gets syntax highlighting, folding, in-file search ([[find]]) and “Open ▾” for your editors. Files copied with Ctrl+C paste into other programs, and files copied elsewhere paste into the panel with Ctrl+V. Dropped on a folder, entries behave as in Explorer: on one disk they move, to another disk they are copied, and Ctrl copies. Cutting with Ctrl+X and pasting moves files on the same disk. Between disks or computers, the panel copies files and keeps the originals."
           }
         ],
         "list1": [
@@ -416,6 +416,12 @@
           "The numbered folders on the server are the sessions’ working folders; each is marked with the project or session it belongs to.",
           "On the server, the two buttons at the end of the path open the session’s working folder, and the memory and conversation records Claude keeps for it."
         ],
+        "list3": [
+          "**Type a path**: click the empty part of the path bar or the type button at its end, and the bar becomes a box. Type or paste a full path, press Enter to go, Esc to go back. A file opens; if the path doesn’t exist or can’t be read, the box says why.",
+          "**Other drives**: on a Windows computer (this one or another), go up once more from a drive’s root to “This PC”, which lists the drives; click one to open it, or type `D:\\` directly."
+        ],
+        "pathFigure": "The path bar: “This PC” first lists the drives, and the button at its end turns the bar into a box.",
+        "pathActions": ["Try typing a path"],
         "prompts1": {
           "title": "Or just have Claude move them",
           "items": [
@@ -427,7 +433,8 @@
       },
       "news": {
         "list1": "Click a file path in a reply to open it in the file panel’s tabbed viewer",
-        "list2": "Open a server session’s working folder and records in one click"
+        "list2": "Open a server session’s working folder and records in one click",
+        "list3": "Type a path in the file panel, and reach other drives on Windows"
       }
     },
     "schedules": {
@@ -472,7 +479,7 @@
     "devices": {
       "title": "Several computers",
       "lead": "Every computer signed in to the same server is listed under “Other computers”.",
-      "words": "other computers several another computer move offline online fork new project",
+      "words": "other computers several another computer move offline online fork new project name rename alias host name",
       "blocks": {
         "list1": [
           "**Joining**: install the desktop client on the other computer and sign in to the same server. A machine without a desktop uses [ccdt online](#always-online).",
@@ -495,10 +502,17 @@
               "text": "See which projects there are under D:\\work on {device}, and run the tests of the one changed most recently"
             }
           ]
-        }
+        },
+        "names": "Naming computers",
+        "namesList": [
+          "**Where**: right-click the computer in the sidebar (or its ⋯) and choose Rename, or use Settings → Device names; in a terminal, `ccdt devices rename <computer> <name>`. Leave the name empty to go back to the host name.",
+          "**What follows**: every window, phone and `ccdt` show the name, and hovering the computer’s name in the sidebar shows its host name. Claude knows the name too: “run the tests on the study computer” is enough.",
+          "**What stays**: the host name Claude reaches it by (`device-laptop-7q2`, say) is set when it first connects and stays through renaming and a new host name, so paths written in earlier conversations still open. No two computers share a name; the server’s own is named under [service identity](#background)."
+        ]
       },
       "news": {
-        "list2": "Start a session in another computer’s project, or move a session there"
+        "list2": "Start a session in another computer’s project, or move a session there",
+        "names": "Give computers names you recognize: every window, ccdt and Claude use them"
       }
     },
     "remote-ops": {
@@ -554,7 +568,7 @@
         },
         "panel": "Inspecting and controlling in the app",
         "listPanel": [
-          "**Background tasks view in the side panel**: click the terminal icon in the right panel toolbar (badged with the running count) to see services grouped by computer, their exit codes, commands and live output; the desktop client can stop, restart and remove ended records, while browsers and phones can view output and stop.",
+          "**Background tasks view in the side panel**: click the “Background tasks” tab at the top of the right panel (badged with the running count) to see services grouped by computer, their exit codes, commands and live output; the desktop client can stop, restart and remove ended records, while browsers and phones can view output and stop.",
           "**In-session running badge**: services started by the current session that are still running appear above the input box; click the badge to jump straight to that service’s output."
         ],
         "actionsPanel": ["Open Background tasks"],
@@ -746,13 +760,13 @@
     "built-in-browser": {
       "title": "Built-in browser (experimental)",
       "lead": "A full browser in the side panel: yours to use, and Claude can open pages, click and fill in forms there too. You watch it work and take over whenever you like.",
-      "words": "browser web page site built-in browser click screenshot sign in cookie import Chrome sites access take over hand back pointer pick element automation MCP local development localhost",
+      "words": "browser web page site built-in browser click screenshot sign in cookie import Chrome sites access dialogs take over hand back pointer pick element automation MCP local development localhost certificate HTTPS not secure self-signed private connection HSTS proceed",
       "blocks": {
         "fig1": "While Claude works: its tabs are a group of their own with a robot mark, the one it works on and the bar below take Claude’s colour, and its pointer is on the page; take over at the bottom right.",
         "steps1": [
           {
             "title": "Open it",
-            "text": "The globe button at the top of the side panel switches between files and the browser. Tabs, the address bar, find in page, zoom, downloads and history work as in any browser.",
+            "text": "The side panel has one row of tabs at the top: files, background tasks and each web page. + opens a new tab: type an address in its box, or click “Browser” for a blank page. The address bar, find in page, zoom, downloads and history work as in any browser.",
             "action": "Open the browser"
           },
           {
@@ -761,7 +775,7 @@
           },
           {
             "title": "Watch it work",
-            "text": "With the panel open you see its pointer and every step. To do something yourself choose “Take over”, then “Hand back to Claude”."
+            "text": "With the panel open you see its pointer and every step. To do something yourself choose “Take over”, then “Hand back to Claude”. Alerts and confirmation requests stay in their own tab. A dot marks one waiting out of view. Claude reads and closes alerts and can answer confirmations. You can answer first or take over."
           }
         ],
         "prompts1": {
@@ -796,6 +810,12 @@
           "**Kept on this computer only**: sign-ins, history and these choices are not sent to the service; each service connection has its own, apart from the browser you normally use."
         ],
         "actions1": ["Open Sites and data"],
+        "certificates": "Secure connections and certificates",
+        "certificatesList": [
+          "**The address bar**: a page that is not encrypted shows a grey “Not secure”; one with a certificate problem, a red one. The shield left of the address shows whether the connection is secure, and the certificate.",
+          "**A certificate not trusted**: the page is stopped first, as in Chrome. Once you are sure it is your own device (a self-signed certificate on your network), choose “Proceed” under “Advanced”; it holds until the program quits, and “Turn on warnings” in the shield’s menu takes it back. A revoked certificate, or a site that uses HSTS, cannot be gone past.",
+          "**Only you can let it in**: Claude cannot open a page that is stopped; it asks you."
+        ],
         "import": "Import sign-ins from Chrome",
         "steps2": [
           {
@@ -852,6 +872,9 @@
           "**The built-in one wins a shared name**: a server named `browser` set up under “MCP (this computer)” is not connected while the built-in browser is on.",
           "**It says what it is**: by default the browser does not pass itself off as another one; a few sites may refuse a sign-in here because of that. Having Claude emulate another device while debugging a page affects that page only."
         ]
+      },
+      "news": {
+        "certificates": "A certificate problem is warned of as in Chrome, and you can proceed once you are sure; the address bar shows whether the connection is secure, and the certificate"
       }
     },
     "always-online": {
@@ -962,6 +985,7 @@
             ["`ccdt -r`", "Pick one of this project’s sessions"],
             ["`ccdt new`", "Start a session"],
             ["`ccdt usage`", "Quota and usage figures; `--here` for this computer’s alone"],
+            ["`ccdt devices`", "Your computers’ names and host names; `rename` names one"],
             ["`ccdt config`", "View and change settings"],
             ["`ccdt upgrade`", "Upgrade the server and ccdt"]
           ]
@@ -1605,7 +1629,7 @@
           "**Several servers**: one window each, with their own credentials, drafts and scheduled tasks."
         ],
         "identity": "Telling servers apart",
-        "p3": "In [Settings › Service identity](settings:identity), give a server a name, a colour and an icon. They are kept on the server, so every client (browsers and phones too) and ccdt show the same: a strip of its colour along the top of the window, its icon at the top of the left bar, and its name before the title of ccdt terminal tabs. Click the icon in the left bar to go to another server’s window, or sign in to a new one.",
+        "p3": "In [Settings › Device names](settings:identity), give a server a name, a colour and an icon. They are kept on the server, so every client (browsers and phones too) and ccdt show the same: a strip of its colour along the top of the window, its icon at the top of the left bar, and its name before the title of ccdt terminal tabs. Click the icon in the left bar to go to another server’s window, or sign in to a new one.",
         "actions1": ["Notification settings", "Plugin settings"],
         "push": "Push to your phone",
         "p1": "Away from the computer, a [plugin](#plugins) pushes approvals, questions and finished tasks to your phone. Plugins run on the server and are shared by every device; a session you’re looking at on the computer isn’t pushed. What each plugin pushes can be switched off event by event in its settings.",

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   continues,
+  deviceHost,
   isFragment,
   pathKey,
   planModeSchema,
@@ -22,6 +23,7 @@ import {
   overfull,
 } from './shared-memory.ts';
 import type { Execution } from './device-terms.ts';
+import type { DeviceName } from './device-names.ts';
 import { phrase } from '@cc-desk-tunnel/i18n';
 import { DomainError, said } from './errors.ts';
 import type {
@@ -148,9 +150,14 @@ export class SessionStore {
       CREATE TABLE IF NOT EXISTS device_mcp_keys (
         device_id TEXT PRIMARY KEY, mcp_key TEXT UNIQUE NOT NULL
       );
+      -- The names of the user's computers (see device-names.ts): the one each gives itself as it last said it, the one
+      -- the user gave it, and the host name sessions reach it by, given once.
+      CREATE TABLE IF NOT EXISTS device_names (
+        device_id TEXT PRIMARY KEY, hostname TEXT NOT NULL, alias TEXT, host TEXT UNIQUE
+      );
       CREATE TABLE IF NOT EXISTS projects (
         device_id TEXT NOT NULL, path_key TEXT NOT NULL, path TEXT NOT NULL, device TEXT NOT NULL,
-        name TEXT, created_at TEXT NOT NULL,
+        name TEXT, created_at TEXT NOT NULL, position INTEGER,
         PRIMARY KEY (device_id, path_key)
       );
       -- The memory of a folder of a computer, kept like its native root after it is no project any more: its Git
@@ -162,6 +169,13 @@ export class SessionStore {
         PRIMARY KEY (device_id, path_key)
       );
     `);
+    // A database from before projects could be put in order has no place for it.
+    if (
+      !this.database
+        .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'position'")
+        .get()
+    )
+      this.database.exec('ALTER TABLE projects ADD COLUMN position INTEGER');
     this.database.prepare("INSERT OR IGNORE INTO history_meta VALUES ('id', ?)").run(randomUUID());
     try {
       this.importJson();
@@ -180,6 +194,7 @@ export class SessionStore {
             (item) =>
               item.payload.type === 'message.delivery' && item.payload.messageId === messageId,
           )?.payload;
+          // A crash can precede persisting the receipt, even when the CLI took the message.
           if (
             delivery?.type === 'message.delivery' &&
             ['submitted', 'queued'].includes(delivery.status)
@@ -410,7 +425,7 @@ export class SessionStore {
           project_memory.remote, project_memory.memory, project_memory.manual
         FROM projects JOIN native_roots USING (device_id, path_key)
         LEFT JOIN project_memory USING (device_id, path_key)
-        ORDER BY projects.created_at, projects.rowid`,
+        ORDER BY projects.position IS NULL, projects.position, projects.created_at, projects.rowid`,
       )
       .all()
       .map((row) => ({
@@ -626,7 +641,7 @@ export class SessionStore {
     this.rootFor(device, path);
     this.database
       .prepare(
-        `INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO projects (device_id, path_key, path, device, name, created_at) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(device_id, path_key) DO UPDATE SET name = COALESCE(excluded.name, projects.name)`,
       )
       .run(device.id, pathKey(path), path, JSON.stringify(device), name ?? null, createdAt);
@@ -638,6 +653,23 @@ export class SessionStore {
       .prepare('DELETE FROM projects WHERE device_id = ? AND path_key = ?')
       .run(deviceId, pathKey(path));
     if (!removed.changes) throw new DomainError('not_found', phrase('service:project.notFound'));
+  }
+  // The computer's projects in the order given; one left out comes after them, as it was made.
+  orderProjects(deviceId: string, paths: string[]) {
+    const place = this.database.prepare(
+      'UPDATE projects SET position = ? WHERE device_id = ? AND path_key = ?',
+    );
+    this.database.exec('BEGIN');
+    try {
+      this.database
+        .prepare('UPDATE projects SET position = NULL WHERE device_id = ?')
+        .run(deviceId);
+      paths.forEach((path, index) => place.run(index, deviceId, pathKey(path)));
+      this.database.exec('COMMIT');
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
   }
   renameProject(deviceId: string, path: string, name: string) {
     const renamed = this.database
@@ -1282,6 +1314,73 @@ export class SessionStore {
       const saved = trySave(fallback);
       if (saved) return saved;
     }
+  }
+  // The names of the user's computers the service has met or the user named, by ID (see device-names.ts).
+  private names?: Map<string, DeviceName>;
+  deviceNames(): Map<string, DeviceName> {
+    this.names ??= new Map(
+      this.database
+        .prepare('SELECT device_id, hostname, alias, host FROM device_names')
+        .all()
+        .map((row) => [
+          String(row.device_id),
+          {
+            hostname: String(row.hostname),
+            ...(row.alias ? { alias: String(row.alias) } : {}),
+            ...(row.host ? { host: String(row.host) } : {}),
+          },
+        ]),
+    );
+    return this.names;
+  }
+  // A computer connected, under the name it gives itself: that name is kept as it said it, and the first time the
+  // computer is given the host name sessions reach it by from then on. Whether what the service calls it changed.
+  seeDevice(device: Pick<Device, 'id' | 'name'>): boolean {
+    const before = this.deviceNames().get(device.id);
+    if (before?.host && before.hostname === device.name) return false;
+    const taken = [...this.deviceNames()].flatMap(([id, entry]) =>
+      id !== device.id && entry.host ? [entry.host] : [],
+    );
+    this.database
+      .prepare(
+        `INSERT INTO device_names (device_id, hostname, host) VALUES (?, ?, ?)
+        ON CONFLICT (device_id) DO UPDATE SET hostname = excluded.hostname,
+          host = COALESCE(device_names.host, excluded.host)`,
+      )
+      .run(device.id, device.name, before?.host ?? deviceHost(device, taken));
+    this.names = undefined;
+    return !before?.host || before.hostname !== device.name;
+  }
+  // The user names one of their computers, `known` as a record has it where the service has not met it since it
+  // kept names; an empty name, or its own host name, gives it back that. A name is one computer's alone: no other is
+  // called so, nor has it as its host name or the host name sessions reach it by. What the service calls it now.
+  renameDevice(
+    device: Pick<Device, 'id' | 'name'>,
+    name: string,
+    others: Pick<Device, 'id' | 'name'>[],
+  ) {
+    const names = this.deviceNames();
+    const hostname = names.get(device.id)?.hostname ?? device.name;
+    const alias = name.trim() && name.trim() !== hostname ? name.trim() : null;
+    if (alias) {
+      const lower = alias.toLowerCase();
+      const called = [
+        ...[...names].flatMap(([id, entry]) =>
+          id === device.id ? [] : [entry.alias, entry.hostname, entry.host],
+        ),
+        ...others.filter((other) => other.id !== device.id).map((other) => other.name),
+      ];
+      if (called.some((other) => other?.toLowerCase() === lower))
+        throw new DomainError('name_taken', phrase('service:device.nameTaken', { name: alias }));
+    }
+    this.database
+      .prepare(
+        `INSERT INTO device_names (device_id, hostname, alias) VALUES (?, ?, ?)
+        ON CONFLICT (device_id) DO UPDATE SET alias = excluded.alias`,
+      )
+      .run(device.id, hostname, alias);
+    this.names = undefined;
+    return alias ?? hostname;
   }
   // A prompt from before shells were named in it names, from its first run on, those its computer has then.
   private nameShells(session: Session) {

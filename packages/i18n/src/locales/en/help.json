@@ -331,6 +331,8 @@
         },
         "queue": "Queue messages",
         "queueActions": ["Open Appearance settings", "Open Shortcuts settings"],
+        "subagents": "Viewing subagents",
+        "subagentsUsage": "The sidebar prioritizes running subagents. Expand it to see past work. Switching between subagents in this session temporarily keeps recent transcripts and reading positions. Click an Agent call or a running agent in the parent conversation. You can also expand the arrow beside a session and select a running or finished agent. The read-only view shows the assignment, tool inputs and outputs, and final reply as Claude Code saves them. Older transcripts may be unavailable. Use “Back to parent” to write, approve a request or stop a task. Respond to ccdt terminal prompts in that terminal.",
         "queueUsage": "A message sent while Claude works takes effect at its next step; a queued one waits until that turn is done and starts a turn of its own. While Claude works, press [[queueSend]] or hold the send button to queue a message (Appearance in Settings can make Enter queue instead). You can queue compaction too. Queued messages show above the message box, one line each: rest the mouse on one, or tap it on a phone, to see it whole. Drag a handle to reorder, or send, edit or delete an item. A stop, an error or a restart of the service pauses the queue: click “Continue” above it to go on; the session list marks it too. While background tasks are still running, the queue says so. For a session open in a `ccdt` terminal, queued messages wait until the terminal closes, then pause until you click “Continue”.",
         "tasks": "Task list",
         "p2": "For longer work Claude lists the steps first and ticks them off as it goes. While some are left, the list shows above the message box; click its title to fold it. `ccdt status` and ACP editors show the progress too. Newer models don’t keep a list on their own, so this server turns it on for them; turn off “Task list” in the CLI settings if you don’t want it.",
@@ -971,7 +973,7 @@
         ],
         "note1": {
           "title": "While a session is open in a terminal",
-          "text": "The client shows which computer the terminal is open on and what it’s doing. A message written here goes to that terminal, as if typed there, except that a leading `!` stays text rather than running a command there; while the terminal is idle you can also compact it from here. While the terminal waits for a choice, has a menu open, or has something typed, it isn’t sent: see to it there. Choose “Continue here” to close that terminal and carry on here; the ccdt there stands by, keeping its computer online, and Enter takes the session back."
+          "text": "Select CLI above the message box to see which computer the terminal is open on and what it’s doing. A message written here goes to that terminal, as if typed there, except that a leading `!` stays text rather than running a command there; while the terminal is idle you can also compact it from here. While the terminal waits for a choice, has a menu open, or has something typed, it isn’t sent: see to it there. In the CLI menu, choose “Continue here” and confirm to close that terminal and carry on here. The other computer stays online with ccdt on standby. Press Enter there to take the session back."
         },
         "tip2": {
           "title": "Write a message locally: Ctrl+]",
